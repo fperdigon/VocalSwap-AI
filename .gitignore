@@ -1,0 +1,40 @@
+# Environment
+.uv_venv/
+venv/
+env/
+__pycache__/
+*.pyc
+
+# Temporary Data
+temp_data/
+temp_sentence_processing/
+tmp_*.wav
+alignment_*.json
+
+#Data
+data/
+
+# Review Data
+review_takes/
+
+# Snippets
+change_snippets/
+sentence_change_snippets/
+
+# Video and large files (to prevent committing movies)
+*.mp4
+*.mkv
+*.avi
+*.mov
+*.flv
+*.wmv
+
+# Audio files
+*.wav
+
+# Root level temporary files
+tmp_o.wav
+tmp_s.wav
+
+# Local secrets
+.env
