@@ -2,22 +2,32 @@ import argparse
 import os
 import shutil
 import glob
-from word_replacer import WordReplacer
+from vocal_swap import VocalSwapAI
 
 def main():
-    parser = argparse.ArgumentParser(description="VocalSwap AI: Replace words in a video using AI voice cloning.")
+    parser = argparse.ArgumentParser(description="VocalSwap AI: Replace words or full sentences in a video using AI voice cloning.")
+    parser.add_argument("--mode", choices=["word", "sentence"], default="word", help="Replacement mode: 'word' or 'sentence' (default: word)")
     parser.add_argument("--video", required=True, help="Path to the input video file")
-    parser.add_argument("--target", required=True, help="The word to replace")
-    parser.add_argument("--replacement", required=True, help="The new word to insert")
+    parser.add_argument("--target", required=True, help="The word (or sentence/phrase) to replace")
+    parser.add_argument("--replacement", help="The new text to insert")
+    parser.add_argument("--silence", action="store_true", help="Silence the target instead of replacing it with new text")
     parser.add_argument("--output", default="VocalSwap_Output.mkv", help="Path to the output video file")
     parser.add_argument("--model", default="base", help="Whisper model name (tiny, base, small, medium, large-v3). Default: base")
-    parser.add_argument("--interactive", action="store_true", help="Generate multiple takes per word and choose the best one")
+    parser.add_argument("--interactive", action="store_true", help="Generate multiple takes per replacement and choose the best one")
     parser.add_argument("--ctx", type=float, default=2.0, help="Context in seconds for review chunks (default: 2.0)")
     parser.add_argument("--takes", type=int, default=20, help="Number of takes to generate in interactive mode (default: 20)")
-    parser.add_argument("--cluster", type=float, default=1.0, help="Cluster nearby occurrences within this many seconds (default: 1.0)")
-    parser.add_argument("--no-reuse", action="store_true", help="Force re-extraction and re-separation of audio")
+    parser.add_argument("--cluster", type=float, default=1.0, help="Group nearby occurrences within this many seconds (default: 1.0)")
+    parser.add_argument("--sub-mode", choices=["mapping", "raw"], default="mapping", help="How to use subtitles if Whisper misses a word: 'mapping' (AI alignment) or 'raw' (subtitle timestamps). Default: mapping")
+    parser.add_argument("--no-reuse", action="store_true", help="Force re-extraction and re-separation of audio (ignore caches)")
     
     args = parser.parse_args()
+    
+    if not args.replacement and not args.silence:
+        print("Error: You must provide either --replacement text or use the --silence flag.")
+        return
+        
+    if args.silence:
+        args.replacement = "silence"
     
     if os.path.abspath(args.video) == os.path.abspath(args.output):
         print("Error: Input video and output video cannot be the same file.")
@@ -31,28 +41,31 @@ def main():
     reuse = not args.no_reuse
     
     try:
-        replacer = WordReplacer()
+        replacer = VocalSwapAI()
         
-        # 1. Extract Audio (Reusable)
+        # 1. Extract Audio
         print("\n[Step 1/6] Extracting audio from video...")
         audio_path = os.path.join(temp_dir, "original_audio.wav")
         replacer.extract_audio(args.video, audio_path, reuse=reuse)
         
-        # 2. Separate Vocals (Reusable & High Quality)
+        # 2. Separate Vocals
         print("\n[Step 2/6] Separating vocals from background music/noise...")
         v_path, b_path = replacer.separate_vocals(audio_path, temp_dir, reuse=reuse)
         
-        # 2.5 Extract Subtitles (Fallback)
+        # 3. Extract Subtitles (Fallback)
         print("\n[Step 3/6] Extracting subtitles for fallback word detection...")
         srt_path = os.path.join(temp_dir, "subtitles.srt")
         sub_file = replacer.extract_subtitles(args.video, srt_path)
         
-        # 3. Transcribe & Align
+        if not v_path or not b_path:
+            raise RuntimeError("Vocal separation failed to produce results.")
+            
+        # 4. Transcribe & Align
         print("\n[Step 4/6] Transcribing and aligning audio with WhisperX...")
         alignment = replacer.transcribe_and_align(v_path, model_name=args.model, reuse=reuse)
         
-        # 4. Process Audio (with take selection & background generation)
-        print("\n[Step 5/6] Generating new voice and processing occurrences...")
+        # 5. Process Audio (with take selection & background generation)
+        print(f"\n[Step 5/6] Generating new voice and processing occurrences in '{args.mode}' mode...")
         final_audio_path = os.path.join(temp_dir, "final_audio.wav")
         occurrences = replacer.process_audio(
             v_path, 
@@ -61,14 +74,16 @@ def main():
             alignment, 
             b_path, 
             final_audio_path,
+            mode=args.mode,
             interactive=args.interactive,
             ctx=args.ctx,
             num_takes=args.takes,
             subtitle_path=sub_file,
-            cluster_threshold=args.cluster
+            cluster_threshold=args.cluster,
+            sub_mode=args.sub_mode
         )
         
-        # 5. Remux Video
+        # 6. Remux Video and Update Subtitles
         print("\n[Step 6/6] Finalizing video: Combining new audio with original video...")
         modified_srt = None
         if sub_file:
@@ -77,16 +92,21 @@ def main():
             
         replacer.remux_video(args.video, final_audio_path, args.output, new_subtitle_path=modified_srt)
         
-        # 6. Snippets
+        # 7. Extract Snippets
         snippet_dir = os.path.join(os.path.dirname(args.output), "change_snippets")
+        # Extract original and final comparison
+        replacer.extract_change_snippets(args.video, occurrences, snippet_dir, prefix="original")
         replacer.extract_change_snippets(args.output, occurrences, snippet_dir, prefix="final")
         
         print(f"\nSuccessfully created: {args.output}")
-        if args.interactive:
-            print(f"Takes generated during process can be reviewed in 'review_takes/' folder.")
+        print(f"Snippets saved in: {snippet_dir}")
+        print(f"Total replacements made: {len(occurrences)}")
         
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        print(f"An error occurred: {e}")
     finally:
-        # We don't delete temp_dir anymore to allow reuse
         pass
 
 if __name__ == "__main__":

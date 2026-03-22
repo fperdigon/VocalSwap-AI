@@ -4,7 +4,7 @@ import subprocess
 import glob
 import shutil
 from moviepy import VideoFileClip
-from word_replacer import WordReplacer
+from vocal_swap import VocalSwapAI
 
 """
 VocalSwap AI: Automated Testing Script.
@@ -36,7 +36,7 @@ def main():
     duration = get_video_duration(video_path)
     print(f"Video duration: {duration:.2f}s")
     
-    replacer = WordReplacer()
+    replacer = VocalSwapAI()
     replacement_word = "TEST" # Generic test word
     
     processed_count = 0
@@ -106,7 +106,7 @@ def main():
             # We run in non-interactive mode for automated testing
             occurrences = replacer.process_audio(
                 v_path, target_word, replacement_word, alignment, b_path, processed_audio,
-                interactive=False, subtitle_path=sub_file
+                mode="word", interactive=False, subtitle_path=sub_file
             )
             
             # --- 6. REMUXING & SUBTITLE REPLACEMENT ---
