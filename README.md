@@ -16,6 +16,17 @@ An automated tool to replace specific words, phrases, or full sentences in a vid
 - **Vocal-Only Silencing**: Easily mute specific words or sentences while keeping background music perfectly audible.
 - **Optimized Caching**: Saves WhisperX and Demucs results to skip heavy processing on subsequent runs.
 
+## Model Pipeline & Architecture
+
+The tool uses a multi-stage AI pipeline to ensure high-quality vocal replacement while preserving the original video's background environment.
+
+1.  **Audio Extraction ([FFmpeg](https://ffmpeg.org/))**: Extracts the source audio track from the video file into a high-fidelity WAV format.
+2.  **Vocal Separation ([Facebook Demucs](https://github.com/facebookresearch/demucs))**: Uses the `htdemucs_ft` or `htdemucs` model to isolate the speaker's vocals from background music and environmental noise.
+3.  **Transcription & Alignment ([WhisperX](https://github.com/m-bain/whisperX))**: Employs Whisper models (from `tiny` to `large-v3`) and a phoneme-based alignment model to obtain precise, word-level timestamps.
+4.  **Voice Cloning & Generation ([Coqui XTTS v2](https://huggingface.co/coqui/XTTS-v2))**: Uses the `xtts_v2` model to clone the original speaker's voice from the isolated vocals and generate the replacement text.
+5.  **Time Alignment & Normalization ([Librosa](https://librosa.org/))**: Performs time-stretching and volume normalization to ensure the generated AI voice fits perfectly within the original timing constraints.
+6.  **Final Remuxing ([FFmpeg](https://ffmpeg.org/))**: Recombines the new vocal track, the original background audio, and the original video stream (along with modified subtitles) into the final output container.
+
 ## Prerequisites
 
 - **NVIDIA GPU**: 8GB+ VRAM recommended.
