@@ -263,8 +263,13 @@ class VocalSwapAI:
                 if chunks:
                     clean_ref = chunks[0]
                     for chunk in chunks[1:]: clean_ref += chunk
-                    clean_ref_path = os.path.join(temp_work_dir, f"tmp_clean_ref_{i}.wav")
-                    clean_ref.export(clean_ref_path, format="wav")
+                    
+                    # XTTS requires at least 0.33s of reference audio
+                    if len(clean_ref) > 330:
+                        clean_ref_path = os.path.join(temp_work_dir, f"tmp_clean_ref_{i}.wav")
+                        clean_ref.export(clean_ref_path, format="wav")
+                    else:
+                        print(f"  [Warning] Cleaned reference for occurrence {i+1} too short ({len(clean_ref)}ms). Using original clip.")
 
                 current_takes = []
                 gen_text = occ.get("text", replacement)
