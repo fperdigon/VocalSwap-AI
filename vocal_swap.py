@@ -470,21 +470,19 @@ class VocalSwapAI:
                         if not interactive: chosen = results[i][0]; break
                         else:
                             choice = input(f"Take (1-{num_takes}), 's' silence, 'n' nothing, 'r' regenerate, '+/-' shift, 'v+/v-' vol, 'f+/f-' front, 'b+/b-' back: ").strip().lower()
-                            if choice == 'r': 
-                                del results[i]; task_queue.put(i)
-                                import time
-                                while i not in results: time.sleep(0.5)
-                                continue
-                            if choice == '+': shifts[i] += 200
-                            elif choice == '-': shifts[i] -= 200
-                            elif choice == 'v+': volumes[i] += 2
-                            elif choice == 'v-': volumes[i] -= 2
-                            elif choice == 'f+': f_pads[i] += 200
-                            elif choice == 'f-': f_pads[i] = max(0, f_pads[i] - 200)
-                            elif choice == 'b+': b_pads[i] += 200
-                            elif choice == 'b-': b_pads[i] = max(0, b_pads[i] - 200)
-                            elif choice in ['+', '-', 'v+', 'v-', 'f+', 'f-', 'b+', 'b-']:
-                                del results[i]; task_queue.put(i)
+                            if choice == 'r' or choice in ['+', '-', 'v+', 'v-', 'f+', 'f-', 'b+', 'b-']:
+                                if choice == '+': shifts[i] += 200
+                                elif choice == '-': shifts[i] -= 200
+                                elif choice == 'v+': volumes[i] += 2
+                                elif choice == 'v-': volumes[i] -= 2
+                                elif choice == 'f+': f_pads[i] += 200
+                                elif choice == 'f-': f_pads[i] = max(0, f_pads[i] - 200)
+                                elif choice == 'b+': b_pads[i] += 200
+                                elif choice == 'b-': b_pads[i] = max(0, b_pads[i] - 200)
+                                
+                                # Regenerate takes with new settings
+                                del results[i]
+                                task_queue.put(i)
                                 import time
                                 while i not in results: time.sleep(0.5)
                                 continue
