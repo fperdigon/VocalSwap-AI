@@ -11,3 +11,4 @@ coqui-tts
 setuptools
 soundfile
 numpy>=1.26.0
+requests

@@ -8,7 +8,9 @@ def main():
     parser = argparse.ArgumentParser(description="VocalSwap AI: Replace words or full sentences in a video using AI voice cloning.")
     parser.add_argument("--mode", choices=["word", "sentence"], default="word", help="Replacement mode: 'word' or 'sentence' (default: word)")
     parser.add_argument("--video", required=True, help="Path to the input video file")
-    parser.add_argument("--target", required=True, help="The word (or sentence/phrase) to replace")
+    parser.add_argument("--target", help="The word (or sentence/phrase) to replace")
+    parser.add_argument("--target-file", help="Read the target from this file instead of --target (keeps it out of shell history and logs)")
+    parser.add_argument("--hide-target", action="store_true", help="Do not print the target in logs or the JSON report")
     parser.add_argument("--replacement", help="The new text to insert")
     parser.add_argument("--silence", action="store_true", help="Silence the target instead of replacing it with new text")
     parser.add_argument("--output", default="VocalSwap_Output.mkv", help="Path to the output video file")
@@ -19,9 +21,29 @@ def main():
     parser.add_argument("--cluster", type=float, default=1.0, help="Group nearby occurrences within this many seconds (default: 1.0)")
     parser.add_argument("--sub-mode", choices=["mapping", "raw"], default="mapping", help="How to use subtitles if Whisper misses a word: 'mapping' (AI alignment) or 'raw' (subtitle timestamps). Default: mapping")
     parser.add_argument("--no-reuse", action="store_true", help="Force re-extraction and re-separation of audio (ignore caches)")
+    parser.add_argument("--language", default="en", help="ISO 639-1 language of the speech being edited, used for alignment, TTS and transcription (default: en)")
+    parser.add_argument("--audio-track", help="Edit only this audio track: index (0, 1, ...) or language tag (e.g. spa). Other tracks, video and subtitles are copied untouched")
+    parser.add_argument("--whisper-backend", choices=["local", "api"], default="local", help="'local' runs WhisperX here; 'api' uses an OpenAI-compatible endpoint from WHISPER_API_BASE / WHISPER_API_KEY / WHISPER_API_MODEL")
+    parser.add_argument("--whisper-prompt", help="Optional decoder prompt for the API backend")
+    parser.add_argument("--subs", help="External SRT used for the subtitle fallback (instead of the first embedded track)")
+    parser.add_argument("--subs-offset", type=float, default=0.0, help="Seconds added to every cue of --subs (to match the edited track)")
+    parser.add_argument("--auto-select", action="store_true", help="Pick the take whose pitch and cadence best match the original speech (non-interactive)")
+    parser.add_argument("--verify-api", action="store_true", help="With --auto-select, require the Whisper API to hear the replacement in the chosen take")
+    parser.add_argument("--mix", choices=["full", "splice"], default="full", help="'full' rebuilds the whole track from separated stems; 'splice' only replaces short windows around each change (rest of the track untouched)")
+    parser.add_argument("--map-min-score", type=float, default=0.5, help="Minimum alignment score to accept a word placed from subtitles (default: 0.5)")
+    parser.add_argument("--template-search", action="store_true", help="For subtitle hits that cannot be aligned, search the word acoustically using confirmed occurrences as templates")
+    parser.add_argument("--keep-unverified", choices=["original", "silence", "best"], default="original", help="With --verify-api: when no take is understood in context, keep the original audio (default), mute the voice keeping the background (silence), or use the best take anyway")
+    parser.add_argument("--detect-only", action="store_true", help="Only detect and report occurrences (no generation, no output file)")
+    parser.add_argument("--report", help="Write detections, per-take metrics and choices to this JSON file")
     
     args = parser.parse_args()
     
+    if args.target_file:
+        with open(args.target_file, encoding="utf-8") as f:
+            args.target = f.read().strip()
+    if not args.target:
+        print("Error: provide --target or --target-file.")
+        return
     if not args.replacement and not args.silence:
         print("Error: You must provide either --replacement text or use the --silence flag.")
         return
@@ -41,12 +63,22 @@ def main():
     reuse = not args.no_reuse
     
     try:
-        replacer = VocalSwapAI()
+        replacer = VocalSwapAI(language=args.language)
+        if args.hide_target:
+            replacer.display_target = "<hidden>"
+        track = replacer.resolve_audio_track(args.video, args.audio_track) if args.audio_track is not None else None
         
         # 1. Extract Audio
         print("\n[Step 1/6] Extracting audio from video...")
-        audio_path = os.path.join(temp_dir, "original_audio.wav")
-        replacer.extract_audio(args.video, audio_path, reuse=reuse)
+        audio_path = os.path.join(temp_dir, f"original_audio{'' if track is None else f'_a{track}'}.wav")
+        replacer.extract_audio(args.video, audio_path, reuse=reuse, stream=track or 0)
+        native_path = None
+        if args.mix == "splice":
+            native_path = os.path.join(temp_dir, f"native_a{track or 0}.wav")
+            if not (reuse and os.path.exists(native_path)):
+                import subprocess
+                subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", args.video, "-map", f"0:a:{track or 0}",
+                                "-c:a", "pcm_s16le", native_path], check=True)
         
         # 2. Separate Vocals
         print("\n[Step 2/6] Separating vocals from background music/noise...")
@@ -55,14 +87,18 @@ def main():
         # 3. Extract Subtitles (Fallback)
         print("\n[Step 3/6] Extracting subtitles for fallback word detection...")
         srt_path = os.path.join(temp_dir, "subtitles.srt")
-        sub_file = replacer.extract_subtitles(args.video, srt_path)
+        if args.subs:
+            sub_file = replacer.shift_subtitles(args.subs, args.subs_offset, srt_path)
+        else:
+            sub_file = replacer.extract_subtitles(args.video, srt_path)
         
         if not v_path or not b_path:
             raise RuntimeError("Vocal separation failed to produce results.")
             
         # 4. Transcribe & Align
         print("\n[Step 4/6] Transcribing and aligning audio with WhisperX...")
-        alignment = replacer.transcribe_and_align(v_path, model_name=args.model, reuse=reuse)
+        alignment = replacer.transcribe_and_align(v_path, model_name=args.model, reuse=reuse,
+                                                  backend=args.whisper_backend, prompt=args.whisper_prompt)
         
         # 5. Process Audio (with take selection & background generation)
         print(f"\n[Step 5/6] Generating new voice and processing occurrences in '{args.mode}' mode...")
@@ -80,23 +116,40 @@ def main():
             num_takes=args.takes,
             subtitle_path=sub_file,
             cluster_threshold=args.cluster,
-            sub_mode=args.sub_mode
+            sub_mode=args.sub_mode,
+            map_min_score=args.map_min_score,
+            template_search=args.template_search,
+            detect_only=args.detect_only,
+            keep_unverified=args.keep_unverified,
+            cue_retranscribe=(args.whisper_backend == "api"),
+            auto_select=args.auto_select,
+            verify_api=args.verify_api,
+            mix=args.mix,
+            original_audio_path=native_path,
+            report_path=args.report
         )
         
+        if args.detect_only:
+            print(f"\nDetection only: {len(occurrences)} occurrences, report in {args.report}")
+            return
+
         # 6. Remux Video and Update Subtitles
         print("\n[Step 6/6] Finalizing video: Combining new audio with original video...")
-        modified_srt = None
-        if sub_file:
-            modified_srt_path = os.path.join(temp_dir, "modified_subtitles.srt")
-            modified_srt = replacer.generate_modified_subtitles(sub_file, args.target, args.replacement, modified_srt_path)
-            
-        replacer.remux_video(args.video, final_audio_path, args.output, new_subtitle_path=modified_srt)
+        if track is not None:
+            # Only the chosen audio track changes; embedded subtitles are copied as they are
+            replacer.remux_replace_track(args.video, final_audio_path, track, args.output)
+        else:
+            modified_srt = None
+            if sub_file:
+                modified_srt_path = os.path.join(temp_dir, "modified_subtitles.srt")
+                modified_srt = replacer.generate_modified_subtitles(sub_file, args.target, args.replacement, modified_srt_path)
+            replacer.remux_video(args.video, final_audio_path, args.output, new_subtitle_path=modified_srt)
         
         # 7. Extract Snippets
         snippet_dir = os.path.join(os.path.dirname(args.output), "change_snippets")
         # Extract original and final comparison
-        replacer.extract_change_snippets(args.video, occurrences, snippet_dir, prefix="original")
-        replacer.extract_change_snippets(args.output, occurrences, snippet_dir, prefix="final")
+        replacer.extract_change_snippets(args.video, occurrences, snippet_dir, prefix="original", audio_track=track or 0)
+        replacer.extract_change_snippets(args.output, occurrences, snippet_dir, prefix="final", audio_track=track or 0)
         
         print(f"\nSuccessfully created: {args.output}")
         print(f"Snippets saved in: {snippet_dir}")

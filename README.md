@@ -89,6 +89,28 @@ Verify your hardware and setup with random samples:
 python test.py
 ```
 
+### 7. Editing one language track of a multi-language file (automatic, non-interactive)
+Replace a name only in the Spanish track, keep video, the other audio tracks and subtitles untouched,
+transcribe through an OpenAI-compatible endpoint, use external subtitles as fallback, generate several
+takes and keep the one whose pitch and cadence best match the original voice:
+```bash
+export WHISPER_API_BASE=http://proxy.example:4000 WHISPER_API_KEY=... WHISPER_API_MODEL=whisper-large-v3
+python main.py --video movie.mkv --audio-track spa --language es \
+  --target-file target.txt --hide-target --replacement "Félix" \
+  --whisper-backend api --subs spanish.srt --subs-offset 1.78 \
+  --takes 12 --auto-select --verify-api --mix splice --report report.json --output movie_new.mkv
+```
+
+**How the take is chosen (`--auto-select`).** Takes vary in XTTS temperature and speed. Each one is
+compared with the original speech in the same slot: median pitch and pitch range (semitones),
+intonation contour correlation, energy-envelope correlation (rhythm), the time-stretch it needs, and
+MFCC timbre similarity. The lowest weighted score wins; with `--verify-api` the best-ranked takes are
+transcribed in order and the first one in which the replacement is heard is used. Everything is
+written to `--report`.
+
+**`--mix splice`** copies the original track and only replaces short crossfaded windows around each
+change, so the rest of the track is not touched by the vocal separation.
+
 ## Key Arguments
 
 | Argument | Description |
@@ -103,6 +125,14 @@ python test.py
 | `--cluster` | Threshold in seconds to group nearby words (Default: 1.0s). |
 | `--takes` | Number of AI takes to generate per replacement (Default: 20). |
 | `--no-reuse` | Force re-extraction and ignore caches. |
+| `--language` | Language of the edited speech (ISO 639-1), used for alignment, TTS and transcription. Default: `en`. |
+| `--audio-track` | Edit only this audio track (index or language tag such as `spa`); everything else is copied. |
+| `--whisper-backend` | `local` (WhisperX here) or `api` (OpenAI-compatible endpoint from `WHISPER_API_BASE`, `WHISPER_API_KEY`, `WHISPER_API_MODEL`). |
+| `--subs`, `--subs-offset` | External SRT for the subtitle fallback, shifted by the given seconds. |
+| `--target-file`, `--hide-target` | Read the target from a file and keep it out of logs and the report. |
+| `--auto-select`, `--verify-api` | Choose takes automatically by pitch/cadence similarity; optionally confirm the word is heard. |
+| `--mix` | `full` (rebuild the track from stems) or `splice` (replace only the changed windows). |
+| `--report` | JSON with detections, per-take metrics and the chosen take. |
 
 ## Interactive Menu Controls
 

@@ -46,32 +46,80 @@ class VocalSwapAI:
     5. Seamless audio merging and final video remuxing (FFmpeg).
     """
     
-    def __init__(self, device="cuda" if torch.cuda.is_available() else "cpu"):
-        """Initializes the AI engine with a specific computation device (GPU/CPU)."""
+    def __init__(self, device="cuda" if torch.cuda.is_available() else "cpu", language="en"):
+        """Initializes the AI engine.
+
+        Args:
+            device: computation device ("cuda" or "cpu").
+            language: ISO 639-1 code of the speech being edited; used for alignment, TTS and
+                API transcription (default "en", the original behaviour).
+        """
         self.device = device
-        print(f"Using device: {self.device}")
+        self.language = language
+        print(f"Using device: {self.device}, language: {self.language}")
+
+    def probe_audio_streams(self, video_path):
+        """Lists the audio streams of a file.
+
+        Returns: list of dicts (codec_name, channels, sample_rate, bit_rate, language, title, default),
+        in audio-stream order (index i is ffmpeg's 0:a:i).
+        """
+        import json
+        out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
+                              "stream=codec_name,channels,sample_rate,bit_rate:stream_tags=language,title:stream_disposition=default",
+                              "-of", "json", video_path], capture_output=True, text=True, check=True).stdout
+        streams = []
+        for s in json.loads(out).get("streams", []):
+            tags = s.get("tags", {})
+            streams.append({"codec_name": s.get("codec_name"), "channels": int(s.get("channels", 2)),
+                            "sample_rate": int(s.get("sample_rate", 48000)), "bit_rate": s.get("bit_rate"),
+                            "language": tags.get("language"), "title": tags.get("title"),
+                            "default": bool(s.get("disposition", {}).get("default"))})
+        return streams
+
+    def resolve_audio_track(self, video_path, spec):
+        """Turns a track spec (None, an index like "1", or a language tag like "spa") into an index."""
+        if spec is None:
+            return 0
+        if str(spec).isdigit():
+            return int(spec)
+        for i, s in enumerate(self.probe_audio_streams(video_path)):
+            if s["language"] == spec:
+                return i
+        raise ValueError(f"No audio track with language '{spec}' in {video_path}")
+
+    def shift_subtitles(self, srt_path, offset, output_path):
+        """Writes a copy of an SRT file with every cue moved by `offset` seconds (may be negative)."""
+        segs = self.parse_subtitles(srt_path)
+        fmt = lambda t: "%02d:%02d:%06.3f" % (t // 3600, t % 3600 // 60, t % 60)
+        with open(output_path, "w", encoding="utf-8") as f:
+            for i, s in enumerate(segs):
+                a, b = max(0.0, s["start"] + offset), max(0.0, s["end"] + offset)
+                f.write(f"{i+1}\n{fmt(a).replace('.', ',')} --> {fmt(b).replace('.', ',')}\n{s['text']}\n\n")
+        return output_path
 
     def get_video_hash(self, video_path):
         """Generates a unique 10-character hash for a video file based on its path and size."""
         file_stats = os.stat(video_path)
         return hashlib.md5(f"{video_path}_{file_stats.st_size}".encode()).hexdigest()[:10]
 
-    def extract_audio(self, video_path, output_audio_path, reuse=True):
+    def extract_audio(self, video_path, output_audio_path, reuse=True, stream=0):
         """
-        Extracts the audio track from a video file into a 16-bit PCM WAV file.
-        
+        Extracts one audio track from a video file into a 16-bit PCM WAV file (44.1 kHz stereo).
+
         Args:
             video_path: Path to the source video file.
             output_audio_path: Destination path for the extracted audio.
             reuse: If True, skips extraction if the file already exists.
+            stream: audio stream index (ffmpeg 0:a:N) to extract; default the first.
         """
         if reuse and os.path.exists(output_audio_path):
             print(f"Reusing existing audio: {output_audio_path}")
             return output_audio_path
-            
-        print(f"Extracting audio from {video_path}...")
+
+        print(f"Extracting audio track {stream} from {video_path}...")
         cmd = [
-            "ffmpeg", "-i", video_path, "-vn", "-acodec", "pcm_s16le", 
+            "ffmpeg", "-i", video_path, "-map", f"0:a:{stream}", "-vn", "-acodec", "pcm_s16le",
             "-ar", "44100", "-ac", "2", output_audio_path, "-y", "-loglevel", "quiet"
         ]
         subprocess.run(cmd, check=True)
@@ -161,8 +209,14 @@ class VocalSwapAI:
                 f.write(f"{i+1}\n{seg['start_str']} --> {seg['end_str']}\n{new_text}\n\n")
         return output_srt_path
 
-    def separate_vocals(self, audio_path, output_dir, reuse=True):
-        """Uses Demucs to isolate vocals. Tries htdemucs_ft first, then htdemucs as fallback."""
+    def separate_vocals(self, audio_path, output_dir, reuse=True, chunk_s=600, overlap_s=4):
+        """Uses Demucs to isolate vocals. Tries htdemucs_ft first, then htdemucs as fallback.
+
+        Recordings longer than chunk_s are separated in overlapping chunks (see
+        _separate_in_chunks): Demucs keeps the whole output in RAM, and a feature-length track
+        was killed by the OOM killer with 18 GB free.
+        Returns: (vocals_path, no_vocals_path), or (None, None).
+        """
         import sys
         filename = os.path.splitext(os.path.basename(audio_path))[0]
         models_to_try = ["htdemucs_ft", "htdemucs"]
@@ -179,8 +233,10 @@ class VocalSwapAI:
             v_path = os.path.join(output_dir, model_name, filename, "vocals.wav")
             nv_path = os.path.join(output_dir, model_name, filename, "no_vocals.wav")
             print(f"Attempting vocal separation with Demucs ({model_name})...")
-            cmd = [sys.executable, "-m", "demucs.separate", "-n", model_name, "--two-stems=vocals", "--segment", "7", "--shifts", "1", audio_path, "-o", output_dir]
             try:
+                if sf.info(audio_path).duration > chunk_s + overlap_s:
+                    return self._separate_in_chunks(audio_path, output_dir, model_name, chunk_s, overlap_s)
+                cmd = [sys.executable, "-m", "demucs.separate", "-n", model_name, "--two-stems=vocals", "--segment", "7", "--shifts", "1", audio_path, "-o", output_dir]
                 subprocess.run(cmd, check=True)
                 if os.path.exists(v_path) and os.path.exists(nv_path): return v_path, nv_path
                 else:
@@ -193,30 +249,105 @@ class VocalSwapAI:
                 if model_name == models_to_try[-1]: raise e
         return None, None
 
-    def transcribe_and_align(self, vocals_path, model_name="base", reuse=True):
-        """Uses WhisperX to transcribe and align audio. Precision is float32 for accuracy."""
+    def _separate_in_chunks(self, audio_path, output_dir, model_name, chunk_s=600, overlap_s=4):
+        """Runs Demucs on overlapping chunks and stitches the stems back together.
+
+        Each chunk is chunk_s + overlap_s long; consecutive chunks overlap by overlap_s and are
+        joined with a linear crossfade, so the result has exactly the input's length.
+        Output files use the same layout as a single Demucs run:
+        <output_dir>/<model>/<name>/vocals.wav and no_vocals.wav.
+        Returns: (vocals_path, no_vocals_path). Raises CalledProcessError if a chunk fails.
+        """
+        import sys
+        name = os.path.splitext(os.path.basename(audio_path))[0]
+        final_dir = os.path.join(output_dir, model_name, name)
+        work = os.path.join(output_dir, f"chunks_{model_name}")
+        os.makedirs(work, exist_ok=True)
+        os.makedirs(final_dir, exist_ok=True)
+        info = sf.info(audio_path)
+        sr, total = info.samplerate, info.frames
+        step, ov = int(chunk_s * sr), int(overlap_s * sr)
+        out = {stem: np.zeros((total, info.channels), dtype=np.float32) for stem in ("vocals", "no_vocals")}
+        k, start = 0, 0
+        while start < total:
+            end = min(total, start + step + ov)
+            cpath = os.path.join(work, f"c{k:03d}.wav")
+            data, _ = sf.read(audio_path, start=start, stop=end, dtype="float32", always_2d=True)
+            sf.write(cpath, data, sr)
+            print(f"  - Demucs chunk {k + 1}: {start / sr:.0f}-{end / sr:.0f}s", flush=True)
+            subprocess.run([sys.executable, "-m", "demucs.separate", "-n", model_name, "--two-stems=vocals",
+                            "--segment", "7", "--shifts", "1", cpath, "-o", work], check=True)
+            for stem in out:
+                y, _ = sf.read(os.path.join(work, model_name, f"c{k:03d}", f"{stem}.wav"), dtype="float32", always_2d=True)
+                y = y[:end - start]
+                if start > 0:  # crossfade the overlap with what the previous chunk wrote
+                    n = min(ov, len(y))
+                    ramp = np.linspace(0, 1, n, dtype=np.float32)[:, None]
+                    out[stem][start:start + n] = out[stem][start:start + n] * (1 - ramp) + y[:n] * ramp
+                    out[stem][start + n:end] = y[n:]
+                else:
+                    out[stem][start:end] = y
+            shutil.rmtree(os.path.join(work, model_name, f"c{k:03d}"), ignore_errors=True)
+            os.remove(cpath)
+            if end >= total:
+                break
+            start += step
+            k += 1
+        paths = []
+        for stem in ("vocals", "no_vocals"):
+            p = os.path.join(final_dir, f"{stem}.wav")
+            sf.write(p, out[stem], sr, subtype="PCM_16")
+            paths.append(p)
+        shutil.rmtree(work, ignore_errors=True)
+        return paths[0], paths[1]
+
+    def transcribe_and_align(self, vocals_path, model_name="base", reuse=True, backend="local", prompt=None):
+        """Transcribes the vocals and adds word-level timestamps.
+
+        Args:
+            vocals_path: isolated vocals WAV.
+            model_name: local Whisper model (backend "local" only).
+            reuse: reuse a cached alignment JSON if present.
+            backend: "local" runs WhisperX on this machine (original behaviour); "api" sends
+                the audio to an OpenAI-compatible endpoint configured through WHISPER_API_*
+                environment variables (see whisper_api.py). Word timestamps always come from
+                the local WhisperX alignment model.
+            prompt: optional decoder prompt for the API backend.
+        Returns: WhisperX alignment result (dict with "segments", each with "words").
+        """
         import json
-        cache_path = os.path.join(os.path.dirname(vocals_path), f"alignment_{model_name}.json")
+        tag = "api" if backend == "api" else model_name
+        cache_path = os.path.join(os.path.dirname(vocals_path), f"alignment_{tag}_{self.language}.json")
         if reuse and os.path.exists(cache_path):
             print(f"Reusing existing WhisperX alignment from cache...")
             with open(cache_path, 'r') as f: return json.load(f)
 
-        compute_type = "float32" if self.device == "cuda" else "int8"
-        print(f"Transcribing and aligning with WhisperX...")
-        print(f"  - Model: {model_name}, Precision: {compute_type}")
-        
-        model = whisperx.load_model(model_name, self.device, compute_type=compute_type)
         audio = whisperx.load_audio(vocals_path)
-        result = model.transcribe(audio, batch_size=4)
-        
+        if backend == "api":
+            import whisper_api
+            print("Transcribing through the Whisper API endpoint...")
+            result = whisper_api.transcribe_long(vocals_path, language=self.language, prompt=prompt)
+            model = None
+        else:
+            compute_type = "float32" if self.device == "cuda" else "int8"
+            print(f"Transcribing and aligning with WhisperX...")
+            print(f"  - Model: {model_name}, Precision: {compute_type}")
+            model = whisperx.load_model(model_name, self.device, compute_type=compute_type)
+            result = model.transcribe(audio, batch_size=4, language=self.language)
+
         # Load second alignment model for word-level timestamps
-        model_a, metadata = whisperx.load_align_model(language_code=result["language"], device=self.device)
+        model_a, metadata = whisperx.load_align_model(language_code=self.language, device=self.device)
         result = whisperx.align(result["segments"], model_a, metadata, audio, self.device, return_char_alignments=False)
-        
+
         with open(cache_path, 'w') as f: json.dump(result, f, indent=2)
         del model, model_a
         torch.cuda.empty_cache()
         return result
+
+    @staticmethod
+    def _clean_word(word):
+        """Lower-cases a word and drops punctuation on both sides (incl. Spanish ¡ and ¿)."""
+        return re.sub(r"^\W+|\W+$", "", word.lower())
 
     def _find_phrase_in_words(self, words, target_phrase):
         """Finds a sequence of words matching the target phrase and returns start/end times."""
@@ -227,21 +358,36 @@ class VocalSwapAI:
         for i in range(len(words) - len(target_tokens) + 1):
             match = True
             for j in range(len(target_tokens)):
-                word_clean = words[i+j].get("word", "").lower().strip(".,!?\" ")
-                if word_clean != target_tokens[j]:
+                word_clean = self._clean_word(words[i+j].get("word", ""))
+                if word_clean != self._clean_word(target_tokens[j]):
                     match = False
                     break
             if match:
                 start = words[i].get("start")
                 end = words[i + len(target_tokens) - 1].get("end")
                 if start is not None and end is not None:
-                    results.append({"start": start, "end": end})
+                    scores = [words[i+k].get("score", 1.0) for k in range(len(target_tokens))]
+                    results.append({"start": start, "end": end, "score": min(scores)})
         return results
 
-    def _generation_worker(self, task_queue, results, takes_dir, orig_vocals, background, occurrences, replacement, interactive, num_takes, ctx_ms, shifts, volumes, f_pads, b_pads, temp_work_dir):
-        """Background thread worker for generating AI voice takes using XTTS v2."""
+    def _generation_worker(self, task_queue, results, takes_dir, orig_vocals, background, occurrences, replacement, interactive, num_takes, ctx_ms, shifts, volumes, f_pads, b_pads, temp_work_dir, auto_select=False, metrics=None):
+        """Background thread worker for generating AI voice takes using XTTS v2.
+
+        For each occurrence index taken from task_queue it builds a voice reference from the
+        isolated vocals (occ["ref_start"]/["ref_end"] if set, otherwise +/-10 s around the word),
+        generates num_takes takes of occ["text"] in self.language, varying temperature and speed
+        between takes so they differ in pitch and cadence, cleans silence, matches loudness and
+        fits each take to the slot length. Results go to results[i] (list of AudioSegment).
+        With auto_select, every take is also scored against the original speech in the slot
+        (see take_selection.compare) and metrics[i] receives one dict per take.
+        A None task ends the worker.
+        """
         print("\n[AI] Loading Voice Model for background generation...")
         tts = TTS("tts_models/multilingual/multi-dataset/xtts_v2").to(self.device)
+        if auto_select:
+            import take_selection
+        temps = [0.65, 0.75, 0.85, 0.55]
+        speeds = [1.0, 0.92, 1.08, 0.96, 1.04, 0.88, 1.12]
         while True:
             try:
                 task = task_queue.get()
@@ -253,7 +399,11 @@ class VocalSwapAI:
                 
                 # Create voice reference clip in temp_work_dir
                 ref_start, ref_end = int(occ["start"] * 1000), int(occ["end"] * 1000)
-                ref_clip = orig_vocals[max(0, ref_start - 10000):min(len(orig_vocals), ref_end + 10000)]
+                r0 = int(occ.get("ref_start", occ["start"] - 10) * 1000)
+                r1 = int(occ.get("ref_end", occ["end"] + 10) * 1000)
+                ref_clip = orig_vocals[max(0, r0):min(len(orig_vocals), r1)]
+                if len(ref_clip) < 3000:  # too little speech to clone a voice: widen it
+                    ref_clip = orig_vocals[max(0, ref_start - 5000):min(len(orig_vocals), ref_end + 5000)]
                 ref_path = os.path.join(temp_work_dir, f"tmp_ref_{i}.wav")
                 ref_clip.export(ref_path, format="wav")
                 
@@ -271,11 +421,14 @@ class VocalSwapAI:
                     else:
                         print(f"  [Warning] Cleaned reference for occurrence {i+1} too short ({len(clean_ref)}ms). Using original clip.")
 
-                current_takes = []
+                orig_seg = orig_vocals[ref_start:ref_end]
+                orig_feat = take_selection.features(take_selection.to_mono16k(orig_seg)) if auto_select else None
+                current_takes, current_metrics = [], []
                 gen_text = occ.get("text", replacement)
                 for j in range(num_takes):
                     rep_p = os.path.join(temp_work_dir, f"tmp_rep_{i}_{j}.wav")
-                    tts.tts_to_file(text=gen_text, speaker_wav=clean_ref_path, language="en", file_path=rep_p)
+                    tts.tts_to_file(text=gen_text, speaker_wav=clean_ref_path, language=self.language, file_path=rep_p,
+                                    speed=speeds[j % len(speeds)], temperature=temps[j % len(temps)])
                     take = AudioSegment.from_file(rep_p)
                     # Clean the generated take
                     take_chunks = split_on_silence(take, min_silence_len=100, silence_thresh=-45)
@@ -284,15 +437,20 @@ class VocalSwapAI:
                         for chunk in take_chunks[1:]: take += chunk
                     
                     # Normalize volume and apply user adjustment
-                    orig_seg = orig_vocals[ref_start:ref_end]
                     take = take + (orig_seg.dBFS - take.dBFS) + volumes[i]
+                    if auto_select:
+                        m = take_selection.compare(orig_feat, take_selection.features(take_selection.to_mono16k(take)),
+                                                   (ref_end - ref_start) / 1000.0)
+                        m.update(take=j + 1, speed=speeds[j % len(speeds)], temperature=temps[j % len(temps)],
+                                 natural_ms=len(take))
+                        current_metrics.append(m)
                     
                     # Ensure exact timing via time-stretching or padding
                     if len(take) > tar_dur:
                         tmp_s = os.path.join(temp_work_dir, f"tmp_s_{i}_{j}.wav")
                         tmp_o = os.path.join(temp_work_dir, f"tmp_o_{i}_{j}.wav")
                         take.export(tmp_s, format="wav")
-                        y, sr = librosa.load(tmp_s)
+                        y, sr = librosa.load(tmp_s, sr=None)
                         y_s = librosa.effects.time_stretch(y, rate=len(take)/tar_dur, n_fft=2048)
                         sf.write(tmp_o, y_s, sr)
                         take = AudioSegment.from_file(tmp_o)
@@ -303,29 +461,62 @@ class VocalSwapAI:
                         take = AudioSegment.silent(duration=min(tot_pad, f_pads[i])) + take + AudioSegment.silent(duration=max(0, tot_pad - f_pads[i]))
 
                     # Create review snippet (Voice + Original Background)
-                    if interactive:
+                    if interactive or auto_select:
                         c_s, c_e = max(0, s_ms - ctx_ms), min(len(orig_vocals), e_ms + ctx_ms)
                         review = (orig_vocals[c_s:s_ms] + take + orig_vocals[e_ms:c_e]).overlay(background[c_s:c_e])
                         review.export(os.path.join(takes_dir, f"occ_{i+1}_take_{j+1}.wav"), format="wav")
                     current_takes.append(take)
                     if os.path.exists(rep_p): os.remove(rep_p)
+                if auto_select:
+                    metrics[i] = current_metrics
                 results[i] = current_takes
                 if clean_ref_path != ref_path and os.path.exists(clean_ref_path): os.remove(clean_ref_path)
                 if os.path.exists(ref_path): os.remove(ref_path)
                 task_queue.task_done()
             except Exception as e:
+                import traceback
+                traceback.print_exc()
                 print(f"Error in AI worker: {e}")
+                results[task] = []
         del tts
         torch.cuda.empty_cache()
 
-    def process_audio(self, vocals_path, target, replacement, alignment_result, background_path, output_path, mode="word", interactive=False, ctx=2.0, num_takes=20, subtitle_path=None, cluster_threshold=1.0, sub_mode="mapping"):
-        """Unified processing loop for word/phrase or full sentence replacement."""
+    def process_audio(self, vocals_path, target, replacement, alignment_result, background_path, output_path, mode="word", interactive=False, ctx=2.0, num_takes=20, subtitle_path=None, cluster_threshold=1.0, sub_mode="mapping", map_min_score=0.5, template_search=False, cue_retranscribe=False, detect_only=False, keep_unverified="original", auto_select=False, verify_api=False, mix="full", original_audio_path=None, report_path=None):
+        """Unified processing loop for word/phrase or full sentence replacement.
+
+        Detects the target (WhisperX words, then subtitles as fallback), clusters nearby hits,
+        generates takes for each cluster and merges the chosen take into the vocals.
+
+        Extra args (all optional, defaults keep the original behaviour):
+            auto_select: choose the take automatically by pitch/cadence/timbre similarity to the
+                original speech instead of always using take 1 (see take_selection.py).
+            verify_api: with auto_select, also require that the Whisper API endpoint hears the
+                replacement in the chosen take (tries the best-ranked takes in order).
+            mix: "full" rebuilds the whole track as new vocals + separated background (original);
+                "splice" keeps original_audio_path untouched and only replaces short windows
+                around each change, crossfaded, so the rest of the track is bit-identical.
+            original_audio_path: the untouched track (WAV) used by mix="splice".
+            report_path: JSON file receiving detections, per-take metrics and the choice.
+            map_min_score: minimum forced-alignment score for a subtitle-mapped word; lower ones
+                (and those landing on a different transcribed word) are rejected.
+            cue_retranscribe: for subtitle hits that could not be aligned, transcribe just that cue
+                (+/-1 s) through the Whisper API, align it and look for the target, also fuzzily
+                over one or two words (short clips are transcribed far better than a whole film).
+            keep_unverified: with verify_api, what to do when no take is understood in context:
+                "original" keeps the original audio there, "silence" mutes the voice and keeps only
+                the background, "best" uses the best-scoring take anyway.
+            detect_only: stop after detection, write the report and return the occurrences.
+            template_search: for subtitle hits that could not be mapped, look for the target
+                acoustically, by comparing the cue's audio with confirmed occurrences.
+        Returns: list of occurrence dicts (start/end are the final, shifted positions).
+        """
+        shown = getattr(self, "display_target", None) or target
         print(f"Loading isolated vocals and background audio...")
         orig_vocals, background = AudioSegment.from_file(vocals_path), AudioSegment.from_file(background_path)
         ctx_ms = int(ctx * 1000)
         
         # 1. DETECTION PHASE
-        print(f"Scanning for target: '{target}' in {mode} mode...")
+        print(f"Scanning for target: '{shown}' in {mode} mode...")
         raw_occurrences = []
         if mode == "word":
             for segment in alignment_result["segments"]:
@@ -343,42 +534,80 @@ class VocalSwapAI:
             print(f"Checking subtitles for missing instances (Sub-mode: {sub_mode})...")
             sub_segments = self.parse_subtitles(subtitle_path)
             model_a, metadata, audio_aligned = None, None, None
+            unresolved = []
             for sub in sub_segments:
                 if target.lower() in sub["text"].lower():
                     if not any(abs(occ["start"] - sub["start"]) < 0.5 for occ in raw_occurrences):
                         method = "Subtitle Fallback (Raw)"
                         
                         if sub_mode == "mapping":
-                            try:
-                                if model_a is None:
-                                    print(f"  - Loading alignment model for subtitle mapping...")
-                                    model_a, metadata = whisperx.load_align_model(language_code="en", device=self.device)
-                                    audio_aligned = whisperx.load_audio(vocals_path)
-                                temp_seg = [{"text": sub["text"], "start": sub["start"], "end": sub["end"]}]
-                                align_res = whisperx.align(temp_seg, model_a, metadata, audio_aligned, self.device)
-                                if "segments" in align_res and len(align_res["segments"]) > 0:
-                                    # Find phrase/word within aligned subtitle
-                                    if mode == "word":
-                                        mapped = self._find_phrase_in_words(align_res["segments"][0].get("words", []), target)
-                                        if mapped:
-                                            sub["start"], sub["end"] = mapped[0]["start"], mapped[0]["end"]
-                                            method = "Subtitle Mapping (AI)"
-                                    else:
-                                        sub["start"], sub["end"] = align_res["segments"][0].get("start", sub["start"]), align_res["segments"][0].get("end", sub["end"])
-                                        method = "Subtitle Mapping (AI)"
-                            except: pass
+                            if model_a is None:
+                                print(f"  - Loading alignment model for subtitle mapping...")
+                                model_a, metadata = whisperx.load_align_model(language_code=self.language, device=self.device)
+                                audio_aligned = whisperx.load_audio(vocals_path)
+                            # Cue timings are approximate and the aligner fails ("backtrack failed")
+                            # when speech falls outside the window: retry with wider windows.
+                            for pad in (0.0, 0.5, 1.5, 3.0):
+                                try:
+                                    temp_seg = [{"text": sub["text"], "start": max(0.0, sub["start"] - pad), "end": sub["end"] + pad}]
+                                    with contextlib.redirect_stdout(open(os.devnull, "w")):
+                                        align_res = whisperx.align(temp_seg, model_a, metadata, audio_aligned, self.device)
+                                except Exception:
+                                    continue
+                                segs_al = align_res.get("segments") or []
+                                if not segs_al:
+                                    continue
+                                if mode == "word":
+                                    mapped = self._find_phrase_in_words(segs_al[0].get("words", []), target)
+                                    if mapped and not self._mapping_plausible(mapped[0], alignment_result, target, map_min_score):
+                                        mapped = None
+                                        break  # a wider window would only move it to another wrong place
+                                    if mapped:
+                                        sub["start"], sub["end"] = mapped[0]["start"], mapped[0]["end"]
+                                        method = "Subtitle Mapping (AI)" + (f" pad {pad}s" if pad else "")
+                                        break
+                                else:
+                                    sub["start"], sub["end"] = segs_al[0].get("start", sub["start"]), segs_al[0].get("end", sub["end"])
+                                    method = "Subtitle Mapping (AI)"
+                                    break
+                            if mode == "word" and method.startswith("Subtitle Fallback") and any(
+                                    o["start"] >= sub["start"] - 0.5 and o["end"] <= sub["end"] + 0.5 for o in raw_occurrences):
+                                continue  # the transcript already found the word inside this cue
+                            if mode == "word" and method.startswith("Subtitle Fallback") and cue_retranscribe:
+                                hit = self._retranscribe_cue(sub, target, model_a, metadata, audio_aligned)
+                                if hit:
+                                    sub["start"], sub["end"] = hit["start"], hit["end"]
+                                    method = "Cue Re-transcription" + (" (fuzzy)" if hit["fuzzy"] else "")
+                            if mode == "word" and method.startswith("Subtitle Fallback"):
+                                # Replacing the whole cue would erase the rest of the sentence.
+                                unresolved.append({"cue_start": sub["start"], "cue_end": sub["end"]})
+                                print(f"  - [Unresolved] word not located inside the cue at {sub['start']:.2f}s; left unchanged")
+                                continue
                         else:
                             method = "Subtitle Raw (User Choice)"
 
+                        # The cue start is not the word start: re-check for duplicates after mapping
+                        if any(sub["start"] < occ["end"] + 0.1 and sub["end"] > occ["start"] - 0.1 for occ in raw_occurrences):
+                            continue
                         raw_occurrences.append({"start": sub["start"], "end": sub["end"], "method": method, "text": sub["text"] if mode == "sentence" else None})
             if model_a:
                 del model_a
                 torch.cuda.empty_cache()
             raw_occurrences.sort(key=lambda x: x["start"])
+            if unresolved and template_search and mode == "word":
+                found = self._template_search(vocals_path, raw_occurrences, unresolved)
+                raw_occurrences = sorted(raw_occurrences + found, key=lambda x: x["start"])
+            self.unresolved = unresolved
         
-        if not raw_occurrences: raise ValueError(f"Target '{target}' not found.")
+        if not raw_occurrences: raise ValueError(f"Target '{shown}' not found.")
+
+        if mode == "word":
+            self._refine_bounds(raw_occurrences, alignment_result, orig_vocals, target)
 
         # 2. CLUSTERING PHASE
+        if mode == "word":
+            # Merging distant words would re-synthesise the speech between them in a cloned voice.
+            cluster_threshold = min(cluster_threshold, 0.15)
         print(f"Grouping occurrences within {cluster_threshold}s...")
         clusters = []
         if raw_occurrences:
@@ -406,11 +635,11 @@ class VocalSwapAI:
                     # Logic to replace phrase while keeping words around it
                     phrase_tokens = target.lower().split()
                     parts = []
-                    ti = 0
+                    ti, replaced = 0, False
                     while ti < len(all_aligned_words):
                         match = True
                         for tj in range(len(phrase_tokens)):
-                            if ti + tj >= len(all_aligned_words) or all_aligned_words[ti+tj].get("word", "").lower().strip(".,!?\" ") != phrase_tokens[tj]:
+                            if ti + tj >= len(all_aligned_words) or self._clean_word(all_aligned_words[ti+tj].get("word", "")) != self._clean_word(phrase_tokens[tj]):
                                 match = False; break
                         if match:
                             # Replaced matched phrase
@@ -419,11 +648,16 @@ class VocalSwapAI:
                             elif matched_text[0].isupper(): parts.append(replacement.capitalize())
                             else: parts.append(replacement.lower())
                             ti += len(phrase_tokens)
+                            replaced = True
                         else:
                             parts.append(all_aligned_words[ti].get("word", ""))
                             ti += 1
-                    final_text = " ".join(parts)
-            occurrences.append({"start": c_start, "end": c_end, "method": methods, "text": final_text})
+                    # Subtitle-detected hits: the recogniser heard something else in the window,
+                    # so its words must not be spoken; say only the replacement.
+                    final_text = " ".join(parts) if replaced else replacement
+            occ = {"start": c_start, "end": c_end, "method": methods, "text": final_text}
+            occ["ref_start"], occ["ref_end"] = self._reference_window(alignment_result, c_start, c_end)
+            occurrences.append(occ)
 
         # 3. SUMMARY PHASE
         audio_hashes = {}
@@ -443,18 +677,22 @@ class VocalSwapAI:
         for idx, occ in enumerate(occurrences): print(f"{idx+1:<3} | {occ['start']:>10.2f} | {occ['method']:<35} | {occ['summary_notes']:<30}")
         print("="*105 + "\n")
         
+        if detect_only:
+            self._write_report(report_path, occurrences)
+            return occurrences
+
         # 4. GENERATION PHASE
         final_vocals, last_end_ms, takes_dir = AudioSegment.empty(), 0, "review_takes"
         if os.path.exists(takes_dir): shutil.rmtree(takes_dir)
         os.makedirs(takes_dir, exist_ok=True)
-        task_queue, results = Queue(), {}
+        task_queue, results, metrics = Queue(), {}, {}
         shifts, volumes, f_pads, b_pads = {i: 0 for i in range(len(occurrences))}, {i: 0 for i in range(len(occurrences))}, {i: 0 for i in range(len(occurrences))}, {i: 0 for i in range(len(occurrences))}
         
         if replacement.lower() != "silence":
             print(f"Starting generation of {num_takes} takes...")
             temp_work_dir = os.path.dirname(output_path)
             for i in range(len(occurrences)): task_queue.put(i)
-            worker = threading.Thread(target=self._generation_worker, args=(task_queue, results, takes_dir, orig_vocals, background, occurrences, replacement, interactive, num_takes, ctx_ms, shifts, volumes, f_pads, b_pads, temp_work_dir), daemon=True)
+            worker = threading.Thread(target=self._generation_worker, args=(task_queue, results, takes_dir, orig_vocals, background, occurrences, replacement, interactive, num_takes, ctx_ms, shifts, volumes, f_pads, b_pads, temp_work_dir, auto_select, metrics), daemon=True)
             worker.start()
 
         for i, occ in enumerate(occurrences):
@@ -467,7 +705,29 @@ class VocalSwapAI:
                     if i in results:
                         s_s, v_db, f_p, b_p = shifts[i]/1000.0, volumes[i], f_pads[i]/1000.0, b_pads[i]/1000.0
                         print(f"\n--- Occurrence {i+1}/{len(occurrences)} at {occ['start']:.2f}s (Shift: {s_s:+.2f}s, Vol: {v_db:+.1f}dB, Pad F:{f_p:+.1f}s B:{b_p:+.1f}s) ---")
-                        if not interactive: chosen = results[i][0]; break
+                        if not results[i]:
+                            print("  [Warning] No takes generated; keeping the original audio here.")
+                            chosen, occ["choice"] = orig_vocals[s_ms:e_ms], "original (generation failed)"
+                            break
+                        if not interactive:
+                            if auto_select and metrics.get(i):
+                                ctx = (orig_vocals, background, s_ms, e_ms, target)
+                                k, rep = self._auto_choose(results[i], metrics[i], replacement, verify_api, ctx)
+                                if rep.get("verified") is False and keep_unverified in ("original", "silence"):
+                                    if keep_unverified == "silence":
+                                        print(f"  [Unverified] no take was understood in context; muting the voice (background kept)")
+                                        chosen = AudioSegment.silent(duration=e_ms - s_ms, frame_rate=orig_vocals.frame_rate).set_channels(orig_vocals.channels)
+                                    else:
+                                        print(f"  [Unverified] no take was understood in context; keeping the original audio")
+                                        chosen = orig_vocals[s_ms:e_ms]
+                                    occ["choice"], occ["selection"], occ["metrics"] = f"{keep_unverified} (unverified)", rep, metrics[i]
+                                    break
+                                occ["choice"], occ["selection"], occ["metrics"] = k + 1, rep, metrics[i]
+                                print(f"  Auto-selected take {k+1} (score {metrics[i][k]['score']}, verified {rep['verified']})")
+                                chosen = results[i][k]
+                            else:
+                                chosen, occ["choice"] = results[i][0], 1
+                            break
                         else:
                             choice = input(f"Take (1-{num_takes}), 's' silence, 'n' nothing, 'r' regenerate, '+/-' shift, 'v+/v-' vol, 'f+/f-' front, 'b+/b-' back: ").strip().lower()
                             if choice == 'r' or choice in ['+', '-', 'v+', 'v-', 'f+', 'f-', 'b+', 'b-']:
@@ -511,8 +771,264 @@ class VocalSwapAI:
         print("\nMerging audio...")
         final_vocals += orig_vocals[last_end_ms:]
         final_audio = final_vocals.overlay(background)
+        if mix == "splice":
+            final_audio = self._splice(original_audio_path, final_audio, occurrences)
         final_audio.export(output_path, format="wav")
+        self._write_report(report_path, occurrences)
         return occurrences
+
+    def _write_report(self, report_path, occurrences):
+        """Writes detections, unresolved subtitle hits, per-take metrics and choices as JSON.
+
+        The occurrence text is omitted when the target is hidden (--hide-target).
+        """
+        if not report_path:
+            return
+        import json
+        clean = lambda v: float(v) if isinstance(v, (np.floating,)) else v
+        with open(report_path, "w") as f:
+            json.dump({"occurrences": [{k: clean(v) for k, v in o.items() if k != "text" or not getattr(self, "display_target", None)}
+                                       for o in occurrences],
+                       "unresolved_subtitle_hits": getattr(self, "unresolved", [])}, f, indent=1, default=str)
+
+    def _mapping_plausible(self, hit, alignment_result, target, min_score):
+        """Sanity check for a word placed by forcing subtitle text onto the audio.
+
+        Subtitles and dubs often disagree; then the aligner still "finds" the word, on top of
+        other speech. Rejects the hit if its alignment score is below min_score, or if the
+        transcript has a different word (3+ letters) covering more than half of the slot.
+        """
+        if hit.get("score", 1.0) < min_score:
+            return False
+        dur = max(hit["end"] - hit["start"], 1e-3)
+        tgt = self._clean_word(target)
+        for seg in alignment_result.get("segments", []):
+            for w in seg.get("words", []):
+                if "start" not in w:
+                    continue
+                cw = self._clean_word(w.get("word", ""))
+                ov = min(w["end"], hit["end"]) - max(w["start"], hit["start"])
+                if cw != tgt and len(cw) >= 3 and ov > 0.5 * dur:
+                    return False
+        return True
+
+    def _refine_bounds(self, occurrences, alignment_result, vocals, target, max_ext=0.3, drop_db=28):
+        """Widens each detected word to where its sound actually starts and ends.
+
+        Forced alignment tends to clip word edges. Each boundary is moved outwards while the
+        isolated-vocals energy (10 ms frames) stays within drop_db of the word's peak, by at most
+        max_ext seconds and never into a neighbouring transcribed word. Updates start/end in place.
+        """
+        words = [w for s in alignment_result.get("segments", []) for w in s.get("words", []) if "start" in w]
+        tgt = self._clean_word(target)
+        for occ in occurrences:
+            s0, e0 = occ["start"], occ["end"]
+            prev_end = max([w["end"] for w in words if w["end"] <= s0 + 0.02 and self._clean_word(w["word"]) != tgt] or [s0 - max_ext])
+            next_start = min([w["start"] for w in words if w["start"] >= e0 - 0.02 and self._clean_word(w["word"]) != tgt] or [e0 + max_ext])
+            lo, hi = max(prev_end, s0 - max_ext), min(next_start, e0 + max_ext)
+            seg = vocals[int(lo * 1000):int(hi * 1000)]
+            frames = [seg[k:k + 10].dBFS for k in range(0, len(seg) - 9, 10)]
+            if not frames:
+                continue
+            a, b = int((s0 - lo) * 100), max(int((s0 - lo) * 100), int((e0 - lo) * 100) - 1)
+            peak = max(frames[a:b + 1] or frames)
+            while a > 0 and frames[a - 1] > peak - drop_db:
+                a -= 1
+            while b < len(frames) - 1 and frames[b + 1] > peak - drop_db:
+                b += 1
+            occ["start"], occ["end"] = round(lo + a / 100, 3), round(lo + (b + 1) / 100, 3)
+            if (occ["start"], occ["end"]) != (round(s0, 3), round(e0, 3)):
+                occ["aligned_bounds"] = [round(s0, 3), round(e0, 3)]
+
+    @staticmethod
+    def _phonetic(word):
+        """Rough phonetic key so spellings that sound alike compare equal (e.g. a name transcribed
+        as English-looking words). Folds accents, silent h, y/i, v/b, z/s, soft c, qu/k, and
+        drops a final vowel-r ending difference by collapsing vowels before r."""
+        import unicodedata
+        w = "".join(c for c in unicodedata.normalize("NFD", word.lower()) if unicodedata.category(c) != "Mn")
+        for a, b in (("ph", "f"), ("qu", "k"), ("ce", "se"), ("ci", "si"), ("c", "k"), ("z", "s"), ("v", "b"),
+                     ("y", "i"), ("h", ""), ("ll", "i"), ("ai", "e"), ("ei", "e")):
+            w = w.replace(a, b)
+        return re.sub(r"(.)\1+", r"\1", w)
+
+    def _retranscribe_cue(self, sub, target, model_a, metadata, audio, pad=1.0, threshold=0.7):
+        """Finds the target inside one subtitle cue by transcribing only that stretch of audio.
+
+        The cue (+/- pad s) is cut from the 16 kHz vocals, sent to the Whisper API, and the
+        returned segments are force-aligned for word times. A word (or up to three consecutive
+        words joined, e.g. a name heard as two words) matches if it equals the target or reaches
+        `threshold` similarity. Returns {"start", "end", "fuzzy"} in absolute seconds, or None.
+        """
+        import difflib
+        import whisper_api
+        sr = 16000
+        a = max(0.0, sub["start"] - pad)
+        b = min(len(audio) / sr, sub["end"] + pad)
+        try:
+            res = whisper_api.transcribe_file_array(audio[int(a * sr):int(b * sr)], sr, language=self.language)
+        except Exception as e:
+            print(f"  - cue re-transcription failed: {e}")
+            return None
+        segs = [{"text": x["text"], "start": a + float(x["start"]), "end": min(b, a + float(x["end"]))}
+                for x in res.get("segments", []) if x.get("text", "").strip()]
+        if not segs:
+            return None
+        try:
+            with contextlib.redirect_stdout(open(os.devnull, "w")):
+                al = whisperx.align(segs, model_a, metadata, audio, self.device)
+        except Exception:
+            return None
+        words = [w for sg in al.get("segments", []) for w in sg.get("words", []) if "start" in w]
+        tgt = self._clean_word(target).replace(" ", "")
+        best = None
+        for i in range(len(words)):
+            for n in (1, 2, 3):
+                if i + n > len(words):
+                    break
+                cand = "".join(self._clean_word(w["word"]) for w in words[i:i + n])
+                r = 1.0 if cand == tgt else max(difflib.SequenceMatcher(None, cand, tgt).ratio(),
+                                                difflib.SequenceMatcher(None, self._phonetic(cand), self._phonetic(tgt)).ratio())
+                if r >= threshold and (best is None or r > best[0]):
+                    best = (r, words[i]["start"], words[i + n - 1]["end"])
+        if not best:
+            return None
+        return {"start": best[1], "end": best[2], "fuzzy": best[0] < 1.0}
+
+    def _template_search(self, vocals_path, confirmed, unresolved, max_templates=12):
+        """Looks for the target word acoustically inside subtitle cues that could not be mapped.
+
+        Templates are MFCC sequences of the confirmed occurrences. For every unresolved cue
+        (+/-1 s), each template is slid over the cue with DTW; the best match is accepted only
+        if its distance is below the leave-one-out distances seen between confirmed templates
+        (95th percentile) and clearly better than the cue's median. Accepted hits are returned
+        as occurrences with method "Acoustic Template"; the rest stay in `unresolved`.
+        """
+        if len(confirmed) < 3:
+            return []
+        y, sr = librosa.load(vocals_path, sr=16000, mono=True)
+        mf = lambda a, b: librosa.feature.mfcc(y=y[int(a * sr):int(b * sr)], sr=sr, n_mfcc=13, hop_length=160)
+        temps = [mf(o["start"], o["end"]) for o in sorted(confirmed, key=lambda o: -(o.get("score") or 1))[:max_templates]]
+        temps = [t for t in temps if t.shape[1] >= 8]
+        norm = lambda m: (m - m.mean(axis=1, keepdims=True)) / (m.std(axis=1, keepdims=True) + 1e-6)
+        temps = [norm(t) for t in temps]
+
+        def dist(t, x):
+            D, wp = librosa.sequence.dtw(t, x, subseq=True, metric="cosine")
+            k = int(np.argmin(D[-1]))
+            return D[-1, k] / t.shape[1], k, wp
+
+        # Calibration: how far a real occurrence is from the other templates.
+        pos = [min(dist(t, u)[0] for j, t in enumerate(temps) if j != i) for i, u in enumerate(temps)]
+        limit = float(np.percentile(pos, 95))
+        found, still = [], []
+        for u in unresolved:
+            a, b = max(0.0, u["cue_start"] - 1.0), u["cue_end"] + 1.0
+            x = norm(mf(a, b))
+            best = min((dist(t, x) + (t.shape[1],) for t in temps), key=lambda r: r[0])
+            d, k, wp, tl = best
+            start_f = int(wp[-1][1]) if len(wp) else max(0, k - tl)
+            # Background: the same templates against random windows of the cue
+            bg = np.median([dist(t, x)[0] for t in temps])
+            u["template_distance"], u["template_limit"] = round(float(d), 4), round(limit, 4)
+            if d <= limit and d < 0.8 * bg:
+                found.append({"start": a + start_f * 0.01, "end": a + (k + 1) * 0.01, "method": "Acoustic Template",
+                              "score": round(1 - d, 3), "text": None})
+            else:
+                still.append(u)
+        unresolved[:] = still
+        return found
+
+    def _reference_window(self, alignment_result, start, end, min_len=6.0, max_len=12.0, gap=1.0):
+        """Picks the stretch of speech used as the voice-cloning reference for one occurrence.
+
+        Starts from the transcript segment that contains [start, end] (most likely the same
+        speaker) and grows it with neighbouring segments separated by less than `gap` seconds
+        until it is at least min_len long, never beyond max_len.
+        Returns: (ref_start, ref_end) in seconds; falls back to +/-5 s around the word.
+        """
+        segs = [s for s in alignment_result.get("segments", []) if "start" in s and "end" in s]
+        hit = [k for k, s in enumerate(segs) if s["start"] - 0.3 <= start and s["end"] + 0.3 >= end]
+        if not hit:
+            return max(0.0, start - 5.0), end + 5.0
+        a = b = hit[0]
+        while segs[b]["end"] - segs[a]["start"] < min_len:
+            grow_left = a > 0 and segs[a]["start"] - segs[a - 1]["end"] < gap
+            grow_right = b + 1 < len(segs) and segs[b + 1]["start"] - segs[b]["end"] < gap
+            if grow_right and segs[b + 1]["end"] - segs[a]["start"] <= max_len:
+                b += 1
+            elif grow_left and segs[b]["end"] - segs[a - 1]["start"] <= max_len:
+                a -= 1
+            else:
+                break
+        return segs[a]["start"], segs[b]["end"]
+
+    def _auto_choose(self, takes, take_metrics, replacement, verify_api, context=None, pre_ms=2000, post_ms=1500):
+        """Ranks one occurrence's takes by their metrics and, if asked, checks intelligibility.
+
+        With verify_api and a context (orig_vocals, background, start_ms, end_ms, target), each
+        take is spliced into the surrounding speech (pre_ms before, post_ms after, background
+        mixed in) and transcribed with no prompt, so Whisper is not nudged towards the answer.
+        A take passes if the replacement is heard and the target is not. Every take is checked
+        and the best-scoring passing take wins.
+        Returns: (take index, selection report) from take_selection.pick_best.
+        """
+        import take_selection
+        check, max_checks = None, 6
+        if verify_api:
+            import whisper_api
+            if context is not None:
+                vocals, background, s_ms, e_ms, target = context
+                a, b = max(0, s_ms - pre_ms), min(len(vocals), e_ms + post_ms)
+                max_checks = len(takes)
+
+                def check(k):
+                    clip = (vocals[a:s_ms] + takes[k] + vocals[e_ms:b]).overlay(background[a:b])
+                    txt = whisper_api.transcribe_segment(clip, None, language=self.language)
+                    ok = take_selection.heard(txt, replacement) and not take_selection.heard(txt, target)
+                    return ok, re.sub(re.escape(target), "***", txt.strip(), flags=re.I)
+            else:
+                def check(k):
+                    txt = whisper_api.transcribe_segment(takes[k], None, language=self.language)
+                    return take_selection.heard(txt, replacement), txt.strip()
+        return take_selection.pick_best(list(enumerate(take_metrics)), check, max_checks=max_checks)
+
+    def _splice(self, original_audio_path, processed, occurrences, margin_ms=60, fade_ms=40):
+        """Copies the original track and replaces only the changed windows with processed audio.
+
+        Args: path of the untouched track (WAV, any rate, mono or stereo), the fully processed
+        audio (AudioSegment, any rate), occurrences with final start/end. Each window is the
+        occurrence +/- margin_ms; windows closer than 3*fade_ms are merged. Every window is
+        joined to the original with an equal-length crossfade on each side, so timing is exact.
+        Side effect: sets occ["splice_window"] = [start_s, end_s] on each occurrence.
+        Returns: AudioSegment at the original track's rate, width and channel count.
+        """
+        orig = AudioSegment.from_file(original_audio_path)
+        if orig.channels > 2:
+            raise ValueError("mix=splice supports mono or stereo tracks only")
+        proc = processed.set_frame_rate(orig.frame_rate).set_channels(orig.channels).set_sample_width(orig.sample_width)
+        wins = []
+        for occ in sorted(occurrences, key=lambda o: o["start"]):
+            a = max(2 * fade_ms, int(occ["start"] * 1000) - margin_ms)
+            b = min(len(orig) - 2 * fade_ms, int(occ["end"] * 1000) + margin_ms)
+            if b <= a:
+                continue
+            if wins and a - wins[-1][1] < 3 * fade_ms:
+                wins[-1][1] = max(wins[-1][1], b)
+                wins[-1][2].append(occ)
+            else:
+                wins.append([a, b, [occ]])
+        if not wins:
+            return orig
+        out = orig[:wins[0][0]]
+        for k, (a, b, occs) in enumerate(wins):
+            out = out.append(proc[a - fade_ms:b + fade_ms], crossfade=fade_ms)
+            nxt = wins[k + 1][0] if k + 1 < len(wins) else len(orig)
+            out = out.append(orig[b:nxt], crossfade=fade_ms)
+            for occ in occs:
+                occ["splice_window"] = [a / 1000.0, b / 1000.0]
+        assert abs(len(out) - len(orig)) <= 1, (len(out), len(orig))
+        return out
 
     def remux_video(self, original_video_path, new_audio_path, output_video_path, new_subtitle_path=None):
         """Combines the processed audio and subtitles back into the original video container."""
@@ -523,10 +1039,54 @@ class VocalSwapAI:
             cmd = ["ffmpeg", "-i", original_video_path, "-i", new_audio_path, "-map", "0:v", "-map", "1:a", "-map", "0:s?", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-c:s", "copy", output_video_path, "-y", "-loglevel", "quiet"]
         subprocess.run(cmd, check=True)
 
-    def extract_change_snippets(self, video_path, occurrences, output_dir, prefix="change"):
-        """Extracts short video clips around each modified section for quick verification."""
+    def remux_replace_track(self, original_video_path, new_audio_path, track_index, output_video_path):
+        """Writes a copy of the video where ONE audio track is replaced and everything else is copied.
+
+        Video, the other audio tracks, subtitles and attachments are stream-copied (bit-identical).
+        The new track is encoded with the same codec, sample rate and channel count as the track
+        it replaces (bit rate: the original's, at least 192k for AAC / 448k for AC-3 and E-AC-3),
+        and keeps its language, title and default flag.
+        """
+        streams = self.probe_audio_streams(original_video_path)
+        src = streams[track_index]
+        enc = {"aac": "aac", "ac3": "ac3", "eac3": "eac3", "mp3": "libmp3lame", "opus": "libopus",
+               "flac": "flac", "vorbis": "libvorbis"}.get(src["codec_name"], "aac")
+        floor = {"aac": 192000, "ac3": 448000, "eac3": 448000}.get(enc, 192000)
+        rate = max(int(src["bit_rate"] or 0), floor)
+        cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", original_video_path, "-i", new_audio_path,
+               "-map", "0:v?"]
+        for k in range(len(streams)):
+            cmd += ["-map", "1:a:0" if k == track_index else f"0:a:{k}"]
+        cmd += ["-map", "0:s?", "-map", "0:t?", "-map_metadata", "0", "-c", "copy",
+                f"-c:a:{track_index}", enc, f"-ar:a:{track_index}", str(src["sample_rate"]),
+                f"-ac:a:{track_index}", str(src["channels"])]
+        if enc != "flac":
+            cmd += [f"-b:a:{track_index}", str(rate)]
+        for k, st in enumerate(streams):
+            cmd += [f"-disposition:a:{k}", "default" if st["default"] else "0"]
+            if k == track_index:
+                for tag in ("language", "title"):
+                    if st[tag]:
+                        cmd += [f"-metadata:s:a:{k}", f"{tag}={st[tag]}"]
+        cmd += ["-cues_to_front", "1", output_video_path] if output_video_path.endswith(".mkv") else [output_video_path]
+        print(f"Remuxing: replacing audio track {track_index} ({src['codec_name']}, {src['channels']} ch, {src['sample_rate']} Hz)...")
+        subprocess.run(cmd, check=True)
+
+    def extract_change_snippets(self, video_path, occurrences, output_dir, prefix="change", audio_track=0):
+        """Extracts 10 s video clips around each modified section for quick verification.
+
+        audio_track selects which audio stream goes into the clips (the edited one).
+        """
         os.makedirs(output_dir, exist_ok=True)
+        has_video = bool(subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "stream=index",
+                                         "-of", "csv=p=0", video_path], capture_output=True, text=True).stdout.strip())
         for i, occ in enumerate(occurrences):
+            if not has_video:
+                s = max(0, occ["start"] - 5)
+                subprocess.run(["ffmpeg", "-ss", str(s), "-i", video_path, "-map", f"0:a:{audio_track}", "-t", "10",
+                                "-c:a", "aac", "-b:a", "192k", os.path.join(output_dir, f"{prefix}_{i+1}.m4a"),
+                                "-y", "-loglevel", "quiet"], check=True)
+                continue
             s = max(0, occ["start"] - 5)
-            cmd = ["ffmpeg", "-ss", str(s), "-i", video_path, "-t", "10", "-c:v", "libx264", "-crf", "23", "-c:a", "aac", "-b:a", "192k", os.path.join(output_dir, f"{prefix}_{i+1}.mp4"), "-y", "-loglevel", "quiet"]
+            cmd = ["ffmpeg", "-ss", str(s), "-i", video_path, "-map", "0:v:0?", "-map", f"0:a:{audio_track}", "-t", "10", "-c:v", "libx264", "-crf", "23", "-c:a", "aac", "-b:a", "192k", os.path.join(output_dir, f"{prefix}_{i+1}.mp4"), "-y", "-loglevel", "quiet"]
             subprocess.run(cmd, check=True)
