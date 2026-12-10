@@ -19,7 +19,7 @@ def main():
     parser.add_argument("--ctx", type=float, default=2.0, help="Context in seconds for review chunks (default: 2.0)")
     parser.add_argument("--takes", type=int, default=20, help="Number of takes to generate in interactive mode (default: 20)")
     parser.add_argument("--cluster", type=float, default=1.0, help="Group nearby occurrences within this many seconds (default: 1.0)")
-    parser.add_argument("--sub-mode", choices=["mapping", "raw"], default="mapping", help="How to use subtitles if Whisper misses a word: 'mapping' (AI alignment) or 'raw' (subtitle timestamps). Default: mapping")
+    parser.add_argument("--sub-mode", choices=["mapping", "raw", "locate"], default="mapping", help="How to use subtitles if Whisper misses a word: 'mapping' (AI alignment), 'raw' (subtitle timestamps) or 'locate' (subtitles in another language: each cue with the target is only a time window to re-transcribe; needs --whisper-backend api). Default: mapping")
     parser.add_argument("--no-reuse", action="store_true", help="Force re-extraction and re-separation of audio (ignore caches)")
     parser.add_argument("--language", default="en", help="ISO 639-1 language of the speech being edited, used for alignment, TTS and transcription (default: en)")
     parser.add_argument("--audio-track", help="Edit only this audio track: index (0, 1, ...) or language tag (e.g. spa). Other tracks, video and subtitles are copied untouched")

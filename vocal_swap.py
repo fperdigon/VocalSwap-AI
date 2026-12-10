@@ -536,45 +536,49 @@ class VocalSwapAI:
             model_a, metadata, audio_aligned = None, None, None
             unresolved = []
             for sub in sub_segments:
-                if target.lower() in sub["text"].lower():
+                if self._cue_has_target(sub["text"], target):
                     if not any(abs(occ["start"] - sub["start"]) < 0.5 for occ in raw_occurrences):
                         method = "Subtitle Fallback (Raw)"
                         
-                        if sub_mode == "mapping":
+                        if sub_mode in ("mapping", "locate"):
                             if model_a is None:
                                 print(f"  - Loading alignment model for subtitle mapping...")
                                 model_a, metadata = whisperx.load_align_model(language_code=self.language, device=self.device)
                                 audio_aligned = whisperx.load_audio(vocals_path)
-                            # Cue timings are approximate and the aligner fails ("backtrack failed")
-                            # when speech falls outside the window: retry with wider windows.
-                            for pad in (0.0, 0.5, 1.5, 3.0):
-                                try:
-                                    temp_seg = [{"text": sub["text"], "start": max(0.0, sub["start"] - pad), "end": sub["end"] + pad}]
-                                    with contextlib.redirect_stdout(open(os.devnull, "w")):
-                                        align_res = whisperx.align(temp_seg, model_a, metadata, audio_aligned, self.device)
-                                except Exception:
-                                    continue
-                                segs_al = align_res.get("segments") or []
-                                if not segs_al:
-                                    continue
-                                if mode == "word":
-                                    mapped = self._find_phrase_in_words(segs_al[0].get("words", []), target)
-                                    if mapped and not self._mapping_plausible(mapped[0], alignment_result, target, map_min_score):
-                                        mapped = None
-                                        break  # a wider window would only move it to another wrong place
-                                    if mapped:
-                                        sub["start"], sub["end"] = mapped[0]["start"], mapped[0]["end"]
-                                        method = "Subtitle Mapping (AI)" + (f" pad {pad}s" if pad else "")
+                            # "locate": the subtitles are in another language, so their text cannot be
+                            # aligned to this audio; cues are only used as time windows to re-transcribe.
+                            if sub_mode == "mapping":
+                                # Cue timings are approximate and the aligner fails ("backtrack failed")
+                                # when speech falls outside the window: retry with wider windows.
+                                for pad in (0.0, 0.5, 1.5, 3.0):
+                                    try:
+                                        temp_seg = [{"text": sub["text"], "start": max(0.0, sub["start"] - pad), "end": sub["end"] + pad}]
+                                        with contextlib.redirect_stdout(open(os.devnull, "w")):
+                                            align_res = whisperx.align(temp_seg, model_a, metadata, audio_aligned, self.device)
+                                    except Exception:
+                                        continue
+                                    segs_al = align_res.get("segments") or []
+                                    if not segs_al:
+                                        continue
+                                    if mode == "word":
+                                        mapped = self._find_phrase_in_words(segs_al[0].get("words", []), target)
+                                        if mapped and not self._mapping_plausible(mapped[0], alignment_result, target, map_min_score):
+                                            mapped = None
+                                            break  # a wider window would only move it to another wrong place
+                                        if mapped:
+                                            sub["start"], sub["end"] = mapped[0]["start"], mapped[0]["end"]
+                                            method = "Subtitle Mapping (AI)" + (f" pad {pad}s" if pad else "")
+                                            break
+                                    else:
+                                        sub["start"], sub["end"] = segs_al[0].get("start", sub["start"]), segs_al[0].get("end", sub["end"])
+                                        method = "Subtitle Mapping (AI)"
                                         break
-                                else:
-                                    sub["start"], sub["end"] = segs_al[0].get("start", sub["start"]), segs_al[0].get("end", sub["end"])
-                                    method = "Subtitle Mapping (AI)"
-                                    break
                             if mode == "word" and method.startswith("Subtitle Fallback") and any(
                                     o["start"] >= sub["start"] - 0.5 and o["end"] <= sub["end"] + 0.5 for o in raw_occurrences):
                                 continue  # the transcript already found the word inside this cue
                             if mode == "word" and method.startswith("Subtitle Fallback") and cue_retranscribe:
-                                hit = self._retranscribe_cue(sub, target, model_a, metadata, audio_aligned)
+                                hit = self._retranscribe_cue(sub, target, model_a, metadata, audio_aligned,
+                                                             pad=2.0 if sub_mode == "locate" else 1.0)
                                 if hit:
                                     sub["start"], sub["end"] = hit["start"], hit["end"]
                                     method = "Cue Re-transcription" + (" (fuzzy)" if hit["fuzzy"] else "")
@@ -839,6 +843,21 @@ class VocalSwapAI:
             occ["start"], occ["end"] = round(lo + a / 100, 3), round(lo + (b + 1) / 100, 3)
             if (occ["start"], occ["end"]) != (round(s0, 3), round(e0, 3)):
                 occ["aligned_bounds"] = [round(s0, 3), round(e0, 3)]
+
+    def _cue_has_target(self, text, target, threshold=0.8):
+        """True if a subtitle cue contains the target: verbatim, or a word that sounds like it.
+
+        Catches spelling variants such as a nickname or baby-talk form of a name. Multi-word
+        targets only match verbatim.
+        """
+        import difflib
+        if target.lower() in text.lower():
+            return True
+        if " " in target.strip():
+            return False
+        key = self._phonetic(self._clean_word(target))
+        return any(difflib.SequenceMatcher(None, self._phonetic(self._clean_word(w)), key).ratio() >= threshold
+                   for w in text.split() if len(self._clean_word(w)) >= 3)
 
     @staticmethod
     def _phonetic(word):

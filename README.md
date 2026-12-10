@@ -121,7 +121,7 @@ change, so the rest of the track is not touched by the vocal separation.
 | `--replacement` | The new text the AI should speak. |
 | `--silence` | Flag to mute the target instead of replacing it. |
 | `--interactive` | Enables the fine-tuning menu and take selection. |
-| `--sub-mode` | `mapping` (AI precision) or `raw` (Exact subtitle timing). |
+| `--sub-mode` | `mapping` (AI precision), `raw` (exact subtitle timing) or `locate` (subtitles in another language: cues containing the target are only time windows that get re-transcribed; needs `--whisper-backend api`). Cues match the target verbatim or by a word that sounds like it (nicknames, baby talk). |
 | `--cluster` | Threshold in seconds to group nearby words (Default: 1.0s). |
 | `--takes` | Number of AI takes to generate per replacement (Default: 20). |
 | `--no-reuse` | Force re-extraction and ignore caches. |
@@ -130,7 +130,11 @@ change, so the rest of the track is not touched by the vocal separation.
 | `--whisper-backend` | `local` (WhisperX here) or `api` (OpenAI-compatible endpoint from `WHISPER_API_BASE`, `WHISPER_API_KEY`, `WHISPER_API_MODEL`). |
 | `--subs`, `--subs-offset` | External SRT for the subtitle fallback, shifted by the given seconds. |
 | `--target-file`, `--hide-target` | Read the target from a file and keep it out of logs and the report. |
-| `--auto-select`, `--verify-api` | Choose takes automatically by pitch/cadence similarity; optionally confirm the word is heard. |
+| `--auto-select`, `--verify-api` | Choose takes automatically by pitch/cadence similarity; with `--verify-api` each take is spliced into its sentence and accepted only if the replacement is heard and the target is not. |
+| `--keep-unverified` | With `--verify-api`, when no take passes: `original` (keep the old audio), `silence` (mute the voice, keep the background) or `best`. |
+| `--map-min-score` | Minimum alignment score for a word placed from subtitles (default 0.5). |
+| `--template-search` | For subtitle hits that cannot be aligned, search the word acoustically using confirmed occurrences. |
+| `--detect-only` | Stop after detection and write the report; use it to review hits before generating. |
 | `--mix` | `full` (rebuild the track from stems) or `splice` (replace only the changed windows). |
 | `--report` | JSON with detections, per-take metrics and the chosen take. |
 
