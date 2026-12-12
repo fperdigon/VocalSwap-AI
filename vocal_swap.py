@@ -17,6 +17,7 @@ from queue import Queue, Empty
 from pydub import AudioSegment
 from pydub.silence import split_on_silence
 from TTS.api import TTS
+import targets as tv
 
 # --- Initialization and Suppression ---
 # Suppress noisy initialization output from third-party libraries (Lightning, Torchcodec, etc.)
@@ -210,14 +211,19 @@ class VocalSwapAI:
         return pattern.sub(replace_func, text)
 
     def generate_modified_subtitles(self, input_srt_path, target, replacement, output_srt_path):
-        """Generates a new SRT file with the target word/phrase replaced globally."""
+        """Generates a new SRT file with the target word/phrase replaced globally.
+
+        `target` is a string or a list of variants; every variant is replaced, longest first.
+        """
         segments = self.parse_subtitles(input_srt_path)
         if not segments: return None
         
         print(f"Generating modified subtitles: {output_srt_path}")
         with open(output_srt_path, 'w', encoding='utf-8') as f:
             for i, seg in enumerate(segments):
-                new_text = self._replace_word_in_text(seg["text"], target, replacement)
+                new_text = seg["text"]
+                for v in sorted(tv.as_variants(target), key=len, reverse=True):
+                    new_text = self._replace_word_in_text(new_text, v, replacement)
                 f.write(f"{i+1}\n{seg['start_str']} --> {seg['end_str']}\n{new_text}\n\n")
         return output_srt_path
 
@@ -386,6 +392,21 @@ class VocalSwapAI:
                     results.append({"start": start, "end": end, "score": min(scores)})
         return results
 
+    def _find_variants_in_words(self, words, variants, fuzzy=None):
+        """Finds any target variant in a list of aligned words (exact after _clean_word).
+
+        Inputs: WhisperX word dicts, the list of variants (each may be multi-word), and an
+        optional phonetic similarity threshold (default: self.variant_fuzzy, normally None)
+        for oddly spelled transcript words (see targets.find_variants_in_words).
+        Output: list of {"start", "end", "score", "variant", "fuzzy"}; overlapping hits of
+        different variants count once. With one variant and no fuzzy threshold the hits are
+        the same as _find_phrase_in_words.
+        """
+        if fuzzy is None:
+            fuzzy = getattr(self, "variant_fuzzy", None)
+        return tv.find_variants_in_words(words, variants, self._clean_word, self._phonetic, fuzzy=fuzzy,
+                                         hidden=bool(getattr(self, "display_target", None)))
+
     def _generation_worker(self, task_queue, results, takes_dir, orig_vocals, background, occurrences, replacement, interactive, num_takes, ctx_ms, shifts, volumes, f_pads, b_pads, temp_work_dir, auto_select=False, metrics=None):
         """Background thread worker for generating AI voice takes using XTTS v2.
 
@@ -497,7 +518,7 @@ class VocalSwapAI:
         del tts
         torch.cuda.empty_cache()
 
-    def process_audio(self, vocals_path, target, replacement, alignment_result, background_path, output_path, mode="word", interactive=False, ctx=2.0, num_takes=20, subtitle_path=None, cluster_threshold=1.0, sub_mode="mapping", map_min_score=0.5, template_search=False, cue_retranscribe=False, detect_only=False, keep_unverified="original", auto_select=False, verify_api=False, mix="full", original_audio_path=None, report_path=None, final_scan_opts=None):
+    def process_audio(self, vocals_path, target, replacement, alignment_result, background_path, output_path, mode="word", interactive=False, ctx=2.0, num_takes=20, subtitle_path=None, cluster_threshold=1.0, sub_mode="mapping", map_min_score=0.5, template_search=False, cue_retranscribe=False, detect_only=False, keep_unverified="original", auto_select=False, verify_api=False, mix="full", original_audio_path=None, report_path=None, final_scan_opts=None, variants=None, variant_fuzzy=None):
         """Unified processing loop for word/phrase or full sentence replacement.
 
         Detects the target (WhisperX words, then subtitles as fallback), clusters nearby hits,
@@ -527,9 +548,22 @@ class VocalSwapAI:
             final_scan_opts: None (off) or a dict {"mode": "report"|"mute", "threshold", "backend",
                 "model", "prompt"}; after the final audio is written, the whole track is
                 re-transcribed and residual target hits are listed (and muted) by final_scan.py.
+            variants: extra spellings/forms of the target (each may be multi-word). `target`
+                (a string, or a list whose first item is canonical) plus these are all detected,
+                mapped, re-transcribed, refined and verified; overlapping hits of different
+                variants are one occurrence. Each occurrence records occ["variant"] (masked as
+                "variant <n>" with a hidden target).
+            variant_fuzzy: optional phonetic similarity threshold (0-1) to also accept transcript
+                words of 4+ characters that sound like a variant; every such hit is logged.
         Returns: list of occurrence dicts (start/end are the final, shifted positions).
         """
+        variants = tv.merge_variants(target, variants)
+        target = variants[0]
+        self.variants, self.variant_fuzzy = variants, variant_fuzzy
+        hidden = bool(getattr(self, "display_target", None))
         shown = getattr(self, "display_target", None) or target
+        if len(variants) > 1:
+            print(f"Target variants: {len(variants)}" + ("" if hidden else " (" + " | ".join(variants) + ")"))
         print(f"Loading isolated vocals and background audio...")
         orig_vocals, background = AudioSegment.from_file(vocals_path), AudioSegment.from_file(background_path)
         ctx_ms = int(ctx * 1000)
@@ -540,13 +574,15 @@ class VocalSwapAI:
         if mode == "word":
             for segment in alignment_result["segments"]:
                 # NEW: Support multi-word phrase detection in word mode
-                found_phrases = self._find_phrase_in_words(segment.get("words", []), target)
+                found_phrases = self._find_variants_in_words(segment.get("words", []), variants)
                 for ph in found_phrases:
-                    raw_occurrences.append({"start": ph["start"], "end": ph["end"], "method": "WhisperX (AI)"})
+                    raw_occurrences.append({"start": ph["start"], "end": ph["end"], "variant": ph["variant"],
+                                            "method": "WhisperX (AI, fuzzy)" if ph["fuzzy"] else "WhisperX (AI)"})
         else: # sentence mode
             for i, segment in enumerate(alignment_result["segments"]):
-                if target.lower() in segment.get("text", "").lower():
-                    raw_occurrences.append({"start": segment["start"], "end": segment["end"], "method": "WhisperX (AI)", "text": segment["text"]})
+                vi = next((k for k, v in enumerate(variants) if v.lower() in segment.get("text", "").lower()), None)
+                if vi is not None:
+                    raw_occurrences.append({"start": segment["start"], "end": segment["end"], "method": "WhisperX (AI)", "text": segment["text"], "variant": vi})
 
         # Subtitle Fallback & Mapping
         if subtitle_path:
@@ -555,7 +591,8 @@ class VocalSwapAI:
             aligner, audio_aligned = None, None
             unresolved = []
             for sub in sub_segments:
-                if self._cue_has_target(sub["text"], target):
+                cue_variant = next((k for k, v in enumerate(variants) if self._cue_has_target(sub["text"], v)), None)
+                if cue_variant is not None:
                     if not any(abs(occ["start"] - sub["start"]) < 0.5 for occ in raw_occurrences):
                         method = "Subtitle Fallback (Raw)"
                         
@@ -581,12 +618,13 @@ class VocalSwapAI:
                                     if not segs_al:
                                         continue
                                     if mode == "word":
-                                        mapped = self._find_phrase_in_words(segs_al[0].get("words", []), target)
-                                        if mapped and not self._mapping_plausible(mapped[0], alignment_result, target, map_min_score):
+                                        mapped = self._find_variants_in_words(segs_al[0].get("words", []), variants, fuzzy=False)
+                                        if mapped and not self._mapping_plausible(mapped[0], alignment_result, variants, map_min_score):
                                             mapped = None
                                             break  # a wider window would only move it to another wrong place
                                         if mapped:
                                             sub["start"], sub["end"] = mapped[0]["start"], mapped[0]["end"]
+                                            cue_variant = mapped[0]["variant"]
                                             method = "Subtitle Mapping (AI)" + (f" pad {pad}s" if pad else "")
                                             break
                                     else:
@@ -597,10 +635,11 @@ class VocalSwapAI:
                                     o["start"] >= sub["start"] - 0.5 and o["end"] <= sub["end"] + 0.5 for o in raw_occurrences):
                                 continue  # the transcript already found the word inside this cue
                             if mode == "word" and method.startswith("Subtitle Fallback") and cue_retranscribe:
-                                hit = self._retranscribe_cue(sub, target, aligner, audio_aligned,
+                                hit = self._retranscribe_cue(sub, variants, aligner, audio_aligned,
                                                              pad=2.0 if sub_mode == "locate" else 1.0)
                                 if hit:
                                     sub["start"], sub["end"] = hit["start"], hit["end"]
+                                    cue_variant = hit["variant"]
                                     method = "Cue Re-transcription" + (" (fuzzy)" if hit["fuzzy"] else "")
                             if mode == "word" and method.startswith("Subtitle Fallback"):
                                 # Replacing the whole cue would erase the rest of the sentence.
@@ -613,7 +652,7 @@ class VocalSwapAI:
                         # The cue start is not the word start: re-check for duplicates after mapping
                         if any(sub["start"] < occ["end"] + 0.1 and sub["end"] > occ["start"] - 0.1 for occ in raw_occurrences):
                             continue
-                        raw_occurrences.append({"start": sub["start"], "end": sub["end"], "method": method, "text": sub["text"] if mode == "sentence" else None})
+                        raw_occurrences.append({"start": sub["start"], "end": sub["end"], "method": method, "text": sub["text"] if mode == "sentence" else None, "variant": cue_variant})
             if aligner:
                 aligner.release()
             raw_occurrences.sort(key=lambda x: x["start"])
@@ -625,7 +664,7 @@ class VocalSwapAI:
         if not raw_occurrences: raise ValueError(f"Target '{shown}' not found.")
 
         if mode == "word":
-            self._refine_bounds(raw_occurrences, alignment_result, orig_vocals, target)
+            self._refine_bounds(raw_occurrences, alignment_result, orig_vocals, variants)
 
         # 2. CLUSTERING PHASE
         if mode == "word":
@@ -646,7 +685,9 @@ class VocalSwapAI:
             methods = ", ".join(sorted(list(set([o["method"] for o in cluster]))))
             if mode == "sentence":
                 orig_text = " ".join([o.get("text", "") for o in cluster if o.get("text")])
-                final_text = self._replace_word_in_text(orig_text, target, replacement)
+                final_text = orig_text
+                for v in sorted(variants, key=len, reverse=True):
+                    final_text = self._replace_word_in_text(final_text, v, replacement)
             else:
                 # Word mode text reconstruction
                 window_buffer, all_aligned_words = 0.05, []
@@ -655,22 +696,19 @@ class VocalSwapAI:
                         if "start" in w and "end" in w and w["start"] >= c_start - window_buffer and w["end"] <= c_end + window_buffer: all_aligned_words.append(w)
                 if not all_aligned_words: final_text = replacement
                 else:
-                    # Logic to replace phrase while keeping words around it
-                    phrase_tokens = target.lower().split()
+                    # Logic to replace phrase (any variant, longest first) while keeping words around it
                     parts = []
                     ti, replaced = 0, False
                     while ti < len(all_aligned_words):
-                        match = True
-                        for tj in range(len(phrase_tokens)):
-                            if ti + tj >= len(all_aligned_words) or self._clean_word(all_aligned_words[ti+tj].get("word", "")) != self._clean_word(phrase_tokens[tj]):
-                                match = False; break
-                        if match:
+                        m = tv.match_variant_at(all_aligned_words, ti, variants, self._clean_word)
+                        if m:
+                            n_tok = m[1]
                             # Replaced matched phrase
-                            matched_text = " ".join([w.get("word", "") for w in all_aligned_words[ti:ti+len(phrase_tokens)]])
+                            matched_text = " ".join([w.get("word", "") for w in all_aligned_words[ti:ti+n_tok]])
                             if matched_text.isupper(): parts.append(replacement.upper())
                             elif matched_text[0].isupper(): parts.append(replacement.capitalize())
                             else: parts.append(replacement.lower())
-                            ti += len(phrase_tokens)
+                            ti += n_tok
                             replaced = True
                         else:
                             parts.append(all_aligned_words[ti].get("word", ""))
@@ -679,6 +717,8 @@ class VocalSwapAI:
                     # so its words must not be spoken; say only the replacement.
                     final_text = " ".join(parts) if replaced else replacement
             occ = {"start": c_start, "end": c_end, "method": methods, "text": final_text}
+            vis = sorted({o["variant"] for o in cluster if o.get("variant") is not None})
+            occ["variant"] = ", ".join(tv.variant_label(variants, k, hidden) for k in vis) or None
             occ["ref_start"], occ["ref_end"] = self._reference_window(alignment_result, c_start, c_end)
             occurrences.append(occ)
 
@@ -692,6 +732,8 @@ class VocalSwapAI:
             if idx > 0:
                 if occ["start"] < occurrences[idx-1]["end"]: notes.append(f"OVERLAPS #{idx}")
                 elif occ["start"] - occurrences[idx-1]["end"] < 0.5: notes.append(f"NEAR #{idx}")
+            if len(variants) > 1 and occ.get("variant"):
+                notes.append(occ["variant"] if hidden else f"as '{occ['variant']}'")
             occ["summary_notes"] = ", ".join(notes)
 
         print("\n" + "="*105)
@@ -734,7 +776,7 @@ class VocalSwapAI:
                             break
                         if not interactive:
                             if auto_select and metrics.get(i):
-                                ctx = (orig_vocals, background, s_ms, e_ms, target)
+                                ctx = (orig_vocals, background, s_ms, e_ms, variants)
                                 k, rep = self._auto_choose(results[i], metrics[i], replacement, verify_api, ctx)
                                 if rep.get("verified") is False and keep_unverified in ("original", "silence"):
                                     if keep_unverified == "silence":
@@ -802,12 +844,12 @@ class VocalSwapAI:
             import final_scan
             print("\nFinal scan of the edited track...")
             self.final_scan_report = final_scan.run_final_scan(
-                output_path, background_path, output_path, target, replacement=replacement,
+                output_path, background_path, output_path, "\n".join(variants), replacement=replacement,
                 mode=final_scan_opts["mode"], threshold=final_scan_opts.get("threshold", 0.8),
                 hide_target=bool(getattr(self, "display_target", None)), language=self.language,
                 backend=final_scan_opts.get("backend", "local"), model_name=final_scan_opts.get("model", "base"),
                 prompt=final_scan_opts.get("prompt"), device=self.device,
-                clean=self._clean_word, phonetic=self._phonetic)
+                clean=self._clean_word, phonetic=self._phonetic, aligner_backend=self.aligner_backend)
         self._write_report(report_path, occurrences)
         return occurrences
 
@@ -833,18 +875,20 @@ class VocalSwapAI:
         Subtitles and dubs often disagree; then the aligner still "finds" the word, on top of
         other speech. Rejects the hit if its alignment score is below min_score, or if the
         transcript has a different word (3+ letters) covering more than half of the slot.
+        `target` is a string or a list of variants; a word equal to ANY variant is not
+        "a different word".
         """
         if hit.get("score", 1.0) < min_score:
             return False
         dur = max(hit["end"] - hit["start"], 1e-3)
-        tgt = self._clean_word(target)
+        tgts = {self._clean_word(v) for v in tv.as_variants(target)}
         for seg in alignment_result.get("segments", []):
             for w in seg.get("words", []):
                 if "start" not in w:
                     continue
                 cw = self._clean_word(w.get("word", ""))
                 ov = min(w["end"], hit["end"]) - max(w["start"], hit["start"])
-                if cw != tgt and len(cw) >= 3 and ov > 0.5 * dur:
+                if cw not in tgts and len(cw) >= 3 and ov > 0.5 * dur:
                     return False
         return True
 
@@ -853,14 +897,15 @@ class VocalSwapAI:
 
         Forced alignment tends to clip word edges. Each boundary is moved outwards while the
         isolated-vocals energy (10 ms frames) stays within drop_db of the word's peak, by at most
-        max_ext seconds and never into a neighbouring transcribed word. Updates start/end in place.
+        max_ext seconds and never into a neighbouring transcribed word (a word equal to any
+        variant of `target`, a string or a list, is not a neighbour). Updates start/end in place.
         """
         words = [w for s in alignment_result.get("segments", []) for w in s.get("words", []) if "start" in w]
-        tgt = self._clean_word(target)
+        tgts = {self._clean_word(v) for v in tv.as_variants(target)}
         for occ in occurrences:
             s0, e0 = occ["start"], occ["end"]
-            prev_end = max([w["end"] for w in words if w["end"] <= s0 + 0.02 and self._clean_word(w["word"]) != tgt] or [s0 - max_ext])
-            next_start = min([w["start"] for w in words if w["start"] >= e0 - 0.02 and self._clean_word(w["word"]) != tgt] or [e0 + max_ext])
+            prev_end = max([w["end"] for w in words if w["end"] <= s0 + 0.02 and self._clean_word(w["word"]) not in tgts] or [s0 - max_ext])
+            next_start = min([w["start"] for w in words if w["start"] >= e0 - 0.02 and self._clean_word(w["word"]) not in tgts] or [e0 + max_ext])
             lo, hi = max(prev_end, s0 - max_ext), min(next_start, e0 + max_ext)
             seg = vocals[int(lo * 1000):int(hi * 1000)]
             frames = [seg[k:k + 10].dBFS for k in range(0, len(seg) - 9, 10)]
@@ -910,7 +955,10 @@ class VocalSwapAI:
         returned segments are force-aligned for word times with `aligner` (an aligner.Aligner;
         `audio` is the whole 16 kHz vocals array). A word (or up to three consecutive
         words joined, e.g. a name heard as two words) matches if it equals the target or reaches
-        `threshold` similarity. Returns {"start", "end", "fuzzy"} in absolute seconds, or None.
+        `threshold` similarity. `target` is a string or a list of variants; the best match over
+        all variants wins (ties go to the earlier variant).
+        Returns {"start", "end", "fuzzy", "variant"} in absolute seconds (variant = index of
+        the matched variant), or None.
         """
         import difflib
         import whisper_api
@@ -932,20 +980,21 @@ class VocalSwapAI:
         except Exception:
             return None
         words = [w for sg in al.get("segments", []) for w in sg.get("words", []) if "start" in w]
-        tgt = self._clean_word(target).replace(" ", "")
         best = None
-        for i in range(len(words)):
-            for n in (1, 2, 3):
-                if i + n > len(words):
-                    break
-                cand = "".join(self._clean_word(w["word"]) for w in words[i:i + n])
-                r = 1.0 if cand == tgt else max(difflib.SequenceMatcher(None, cand, tgt).ratio(),
-                                                difflib.SequenceMatcher(None, self._phonetic(cand), self._phonetic(tgt)).ratio())
-                if r >= threshold and (best is None or r > best[0]):
-                    best = (r, words[i]["start"], words[i + n - 1]["end"])
+        for vi, variant in enumerate(tv.as_variants(target)):
+            tgt = "".join(self._clean_word(t) for t in variant.split())
+            for i in range(len(words)):
+                for n in (1, 2, 3):
+                    if i + n > len(words):
+                        break
+                    cand = "".join(self._clean_word(w["word"]) for w in words[i:i + n])
+                    r = 1.0 if cand == tgt else max(difflib.SequenceMatcher(None, cand, tgt).ratio(),
+                                                    difflib.SequenceMatcher(None, self._phonetic(cand), self._phonetic(tgt)).ratio())
+                    if r >= threshold and (best is None or r > best[0]):
+                        best = (r, words[i]["start"], words[i + n - 1]["end"], vi)
         if not best:
             return None
-        return {"start": best[1], "end": best[2], "fuzzy": best[0] < 1.0}
+        return {"start": best[1], "end": best[2], "fuzzy": best[0] < 1.0, "variant": best[3]}
 
     def _template_search(self, vocals_path, confirmed, unresolved, max_templates=12):
         """Looks for the target word acoustically inside subtitle cues that could not be mapped.
@@ -1021,8 +1070,9 @@ class VocalSwapAI:
         With verify_api and a context (orig_vocals, background, start_ms, end_ms, target), each
         take is spliced into the surrounding speech (pre_ms before, post_ms after, background
         mixed in) and transcribed with no prompt, so Whisper is not nudged towards the answer.
-        A take passes if the replacement is heard and the target is not. Every take is checked
-        and the best-scoring passing take wins.
+        `target` may be a string or a list of variants. A take passes if the replacement is
+        heard and NO variant is; every variant is masked as *** in the logged transcript.
+        Every take is checked and the best-scoring passing take wins.
         Returns: (take index, selection report) from take_selection.pick_best.
         """
         import take_selection
@@ -1031,14 +1081,15 @@ class VocalSwapAI:
             import whisper_api
             if context is not None:
                 vocals, background, s_ms, e_ms, target = context
+                variants = tv.as_variants(target)
                 a, b = max(0, s_ms - pre_ms), min(len(vocals), e_ms + post_ms)
                 max_checks = len(takes)
 
                 def check(k):
                     clip = (vocals[a:s_ms] + takes[k] + vocals[e_ms:b]).overlay(background[a:b])
                     txt = whisper_api.transcribe_segment(clip, None, language=self.language)
-                    ok = take_selection.heard(txt, replacement) and not take_selection.heard(txt, target)
-                    return ok, re.sub(re.escape(target), "***", txt.strip(), flags=re.I)
+                    ok = take_selection.heard(txt, replacement) and not any(take_selection.heard(txt, v) for v in variants)
+                    return ok, tv.mask_variants(txt.strip(), variants)
             else:
                 def check(k):
                     txt = whisper_api.transcribe_segment(takes[k], None, language=self.language)

@@ -206,9 +206,10 @@ class ModelSteps:
     prompt (API decoder prompt), device ("cuda"/"cpu").
     """
 
-    def __init__(self, language="en", backend="local", model_name="base", prompt=None, device="cpu"):
-        """Stores settings; nothing is loaded yet. Output: none."""
+    def __init__(self, language="en", backend="local", model_name="base", prompt=None, device="cpu", aligner_backend="auto"):
+        """Stores settings; nothing is loaded yet. aligner_backend is passed to aligner.Aligner. Output: none."""
         self.language, self.backend, self.model_name = language, backend, model_name
+        self.aligner_backend = aligner_backend
         self.prompt, self.device = prompt, device
         self._align = None
 
@@ -235,16 +236,15 @@ class ModelSteps:
         return [{"start": s["start"], "end": s["end"], "text": s["text"]} for s in res["segments"]]
 
     def align(self, segments, audio16k):
-        """Force-aligns segments against the full audio with WhisperX (the single alignment hook).
+        """Force-aligns segments against the full audio with aligner.Aligner (the single alignment hook).
 
         Inputs: segments [{"start","end","text"}], 16 kHz mono array. Output: list of words
         [{"word","start","end"}] with absolute seconds (words that could not be timed are dropped).
         """
-        import whisperx
+        from aligner import Aligner
         if self._align is None:
-            self._align = whisperx.load_align_model(language_code=self.language, device=self.device)
-        model_a, metadata = self._align
-        res = whisperx.align(segments, model_a, metadata, audio16k, self.device, return_char_alignments=False)
+            self._align = Aligner(self.language, self.device, self.aligner_backend)
+        res = self._align.align(segments, audio16k)
         return [w for sg in res.get("segments", []) for w in sg.get("words", []) if "start" in w and "end" in w]
 
     def locate_words(self, suspect, audio16k, pad=1.0):
@@ -278,7 +278,7 @@ class ModelSteps:
 def run_final_scan(audio_path, background_path, output_path, target, replacement=None, mode="report",
                    threshold=0.8, max_passes=3, hide_target=False, language="en", backend="local",
                    model_name="base", prompt=None, device="cpu", clean=None, phonetic=None,
-                   transcribe_fn=None, locate_fn=None, margin_ms=60, fade_ms=40):
+                   transcribe_fn=None, locate_fn=None, margin_ms=60, fade_ms=40, aligner_backend="auto"):
     """Scans the finished track for residual target occurrences and optionally mutes them.
 
     Inputs: audio_path (edited WAV), background_path (Demucs no_vocals stem), output_path (where
@@ -288,6 +288,7 @@ def run_final_scan(audio_path, background_path, output_path, target, replacement
     backend ("api"/"local"), model_name, prompt, device, clean/phonetic (helper callables, usually
     VocalSwapAI._clean_word / _phonetic). transcribe_fn(audio_path, audio16k) -> segments and
     locate_fn(suspect, audio16k) -> timed words replace the Whisper steps (for tests).
+    aligner_backend ("auto"/"whisperx"/"torchaudio") selects the aligner.Aligner backend.
     Flow: transcribe, flag suspect segments, locate the word span of each, (mute mode) replace the
     spans with background and repeat, up to max_passes fix passes plus one verification scan.
     Output: report dict {"mode","threshold","passes":[{"pass","hits","spans":[...]}],
@@ -303,7 +304,7 @@ def run_final_scan(audio_path, background_path, output_path, target, replacement
     matcher = Matcher(variants, threshold, clean, phonetic, exclude=repl)
     steps = None
     if transcribe_fn is None or locate_fn is None:
-        steps = ModelSteps(language, backend, model_name, prompt, device)
+        steps = ModelSteps(language, backend, model_name, prompt, device, aligner_backend)
         transcribe_fn = transcribe_fn or steps.transcribe_full
         locate_fn = locate_fn or steps.locate_words
     shown = "***" if hide_target else canonical

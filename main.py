@@ -4,6 +4,7 @@ import shutil
 import glob
 from vocal_swap import VocalSwapAI
 from subs_edit import parse_target_variants, build_subtitle_output, add_to_report
+import targets as tv
 
 def main():
     """Command-line entry point: parses the options and runs the whole pipeline.
@@ -17,7 +18,9 @@ def main():
     parser.add_argument("--mode", choices=["word", "sentence"], default="word", help="Replacement mode: 'word' or 'sentence' (default: word)")
     parser.add_argument("--video", required=True, help="Path to the input video file")
     parser.add_argument("--target", help="The word (or sentence/phrase) to replace")
-    parser.add_argument("--target-file", help="Read the target from this file instead of --target (keeps it out of shell history and logs)")
+    parser.add_argument("--target-file", help="Read the target from this file instead of --target (keeps it out of shell history and logs). One variant per line; blank lines and '#' lines are ignored; the first line is the canonical target")
+    parser.add_argument("--target-alt", help="Extra spellings/forms of the target, separated by '|' (e.g. \"variant one|variant two\"); each may be several words")
+    parser.add_argument("--variant-fuzzy", type=float, default=None, metavar="THRESHOLD", help="Also accept transcript words of 4+ characters whose phonetic key is this similar (0-1, e.g. 0.85) to a variant; every fuzzy hit is logged. Default: off")
     parser.add_argument("--hide-target", action="store_true", help="Do not print the target in logs or the JSON report")
     parser.add_argument("--replacement", help="The new text to insert")
     parser.add_argument("--silence", action="store_true", help="Silence the target instead of replacing it with new text")
@@ -57,17 +60,19 @@ def main():
 
     args = parser.parse_args()
     
+    variants = []
     if args.target_file:
         with open(args.target_file, encoding="utf-8") as f:
-            variants = parse_target_variants(f.read())   # one variant per line, first is canonical
-        args.target = variants[0] if variants else ""
+            variants = tv.parse_target_text(f.read())
+    variants = tv.merge_variants(variants or args.target, tv.split_alt(args.target_alt))
+    args.target = variants[0] if variants else None
     if not args.target:
         print("Error: provide --target or --target-file.")
         return
-    if args.target_file:
-        target_variants = variants
-    else:
-        target_variants = [args.target]
+    if args.variant_fuzzy is not None and not 0 < args.variant_fuzzy <= 1:
+        print("Error: --variant-fuzzy must be between 0 and 1.")
+        return
+    target_variants = variants
     if not args.replacement and not args.silence:
         print("Error: You must provide either --replacement text or use the --silence flag.")
         return
@@ -172,7 +177,9 @@ def main():
             report_path=args.report,
             final_scan_opts=None if args.final_scan == "off" else {
                 "mode": args.final_scan, "threshold": args.final_scan_threshold,
-                "backend": args.whisper_backend, "model": args.model, "prompt": args.whisper_prompt}
+                "backend": args.whisper_backend, "model": args.model, "prompt": args.whisper_prompt},
+            variants=variants,
+            variant_fuzzy=args.variant_fuzzy
         )
         
         if args.detect_only:
@@ -205,7 +212,7 @@ def main():
             modified_srt = None
             if sub_file:
                 modified_srt_path = os.path.join(temp_dir, "modified_subtitles.srt")
-                modified_srt = replacer.generate_modified_subtitles(sub_file, args.target, args.replacement, modified_srt_path)
+                modified_srt = replacer.generate_modified_subtitles(sub_file, variants, args.replacement, modified_srt_path)
             replacer.remux_video(args.video, final_audio_path, args.output, new_subtitle_path=modified_srt)
         
         if edit_subs:
