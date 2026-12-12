@@ -407,7 +407,7 @@ class VocalSwapAI:
         return tv.find_variants_in_words(words, variants, self._clean_word, self._phonetic, fuzzy=fuzzy,
                                          hidden=bool(getattr(self, "display_target", None)))
 
-    def _generation_worker(self, task_queue, results, takes_dir, orig_vocals, background, occurrences, replacement, interactive, num_takes, ctx_ms, shifts, volumes, f_pads, b_pads, temp_work_dir, auto_select=False, metrics=None):
+    def _generation_worker(self, task_queue, results, takes_dir, orig_vocals, background, occurrences, replacement, interactive, num_takes, ctx_ms, shifts, volumes, f_pads, b_pads, temp_work_dir, auto_select=False, metrics=None, carrier_mode="off", reuse_takes=True, force_regen=None):
         """Background thread worker for generating AI voice takes using XTTS v2.
 
         For each occurrence index taken from task_queue it builds a voice reference from the
@@ -417,12 +417,26 @@ class VocalSwapAI:
         fits each take to the slot length. Results go to results[i] (list of AudioSegment).
         With auto_select, every take is also scored against the original speech in the slot
         (see take_selection.compare) and metrics[i] receives one dict per take.
-        A None task ends the worker.
+
+        carrier_mode ("off", "on", "mix"): with "on" every take, with "mix" every other take,
+        is synthesised inside occ["carrier"] (its sentence, see carrier.py) and cut out by
+        forced alignment; takes fall back to plain generation when that fails.
+        occ["take_sources"] receives "carrier" / "plain" / "plain (carrier fallback)" per take.
+
+        Takes are cached under <temp_work_dir>/takes_cache/<key>/ (see takes_cache.py) before
+        they are fitted to the slot; with reuse_takes, an entry whose key matches is loaded
+        instead of synthesised. Indices in the force_regen set (interactive 'r' and
+        adjustments) bypass the cache once and refresh it. The XTTS model is loaded only when
+        something has to be synthesised. A None task ends the worker.
         """
-        print("\n[AI] Loading Voice Model for background generation...")
-        tts = TTS("tts_models/multilingual/multi-dataset/xtts_v2").to(self.device)
+        import carrier as carrier_lib
+        import takes_cache
+        xtts_model = "tts_models/multilingual/multi-dataset/xtts_v2"
+        tts = None
         if auto_select:
             import take_selection
+        force_regen = force_regen if force_regen is not None else set()
+        cache_root = os.path.join(temp_work_dir, "takes_cache")
         temps = [0.65, 0.75, 0.85, 0.55]
         speeds = [1.0, 0.92, 1.08, 0.96, 1.04, 0.88, 1.12]
         while True:
@@ -459,29 +473,56 @@ class VocalSwapAI:
                         print(f"  [Warning] Cleaned reference for occurrence {i+1} too short ({len(clean_ref)}ms). Using original clip.")
 
                 orig_seg = orig_vocals[ref_start:ref_end]
-                orig_feat = take_selection.features(take_selection.to_mono16k(orig_seg)) if auto_select else None
+                orig_feat = None
                 current_takes, current_metrics = [], []
                 gen_text = occ.get("text", replacement)
-                for j in range(num_takes):
-                    rep_p = os.path.join(temp_work_dir, f"tmp_rep_{i}_{j}.wav")
-                    tts.tts_to_file(text=gen_text, speaker_wav=clean_ref_path, language=self.language, file_path=rep_p,
-                                    speed=speeds[j % len(speeds)], temperature=temps[j % len(temps)])
-                    take = AudioSegment.from_file(rep_p)
-                    # Clean the generated take
-                    take_chunks = split_on_silence(take, min_silence_len=100, silence_thresh=-45)
-                    if take_chunks:
-                        take = take_chunks[0]
-                        for chunk in take_chunks[1:]: take += chunk
-                    
-                    # Normalize volume and apply user adjustment
-                    take = take + (orig_seg.dBFS - take.dBFS) + volumes[i]
+                occ_carrier = occ.get("carrier") if carrier_mode != "off" else None
+                key = takes_cache.cache_key({
+                    "model": xtts_model, "start_ms": ref_start, "end_ms": ref_end, "text": gen_text,
+                    "replacement": replacement, "language": self.language, "carrier_mode": carrier_mode,
+                    "carrier": occ_carrier["text"] if occ_carrier else None, "takes": num_takes,
+                    "temps": temps, "speeds": speeds, "ref": [r0, r1], "volume": volumes[i],
+                    "ref_md5": hashlib.md5(ref_clip.raw_data).hexdigest(),
+                    "orig_md5": hashlib.md5(orig_seg.raw_data).hexdigest()})
+                cached = takes_cache.load(cache_root, key, num_takes) if reuse_takes and i not in force_regen else None
+                force_regen.discard(i)
+                if cached:
+                    natural, info = cached
+                    print(f"  [Cache] occurrence {i+1}: reusing {num_takes} cached takes")
+                else:
+                    natural, info = [], []
+                    if tts is None:
+                        print("\n[AI] Loading Voice Model for background generation...")
+                        tts = TTS(xtts_model).to(self.device)
+                    for j in range(num_takes):
+                        rep_p = os.path.join(temp_work_dir, f"tmp_rep_{i}_{j}.wav")
+                        take, source = carrier_lib.render_take(
+                            tts, gen_text, occ_carrier, carrier_lib.uses_carrier(carrier_mode, j), clean_ref_path,
+                            self.language, self.device, speeds[j % len(speeds)], temps[j % len(temps)], rep_p)
+                        # Clean the generated take
+                        take_chunks = split_on_silence(take, min_silence_len=100, silence_thresh=-45)
+                        if take_chunks:
+                            take = take_chunks[0]
+                            for chunk in take_chunks[1:]: take += chunk
+                        # Normalize volume and apply user adjustment
+                        take = take + (orig_seg.dBFS - take.dBFS) + volumes[i]
+                        natural.append(take)
+                        info.append({"source": source, "metrics": None})
+                        if os.path.exists(rep_p): os.remove(rep_p)
+                dirty = not cached
+                for j, take in enumerate(natural):
                     if auto_select:
-                        m = take_selection.compare(orig_feat, take_selection.features(take_selection.to_mono16k(take)),
-                                                   (ref_end - ref_start) / 1000.0)
-                        m.update(take=j + 1, speed=speeds[j % len(speeds)], temperature=temps[j % len(temps)],
-                                 natural_ms=len(take))
+                        m = info[j].get("metrics")
+                        if not m:
+                            if orig_feat is None:
+                                orig_feat = take_selection.features(take_selection.to_mono16k(orig_seg))
+                            m = take_selection.compare(orig_feat, take_selection.features(take_selection.to_mono16k(take)),
+                                                       (ref_end - ref_start) / 1000.0)
+                            m.update(take=j + 1, speed=speeds[j % len(speeds)], temperature=temps[j % len(temps)],
+                                     natural_ms=len(take), source=info[j]["source"])
+                            info[j]["metrics"], dirty = m, True
                         current_metrics.append(m)
-                    
+
                     # Ensure exact timing via time-stretching or padding
                     if len(take) > tar_dur:
                         tmp_s = os.path.join(temp_work_dir, f"tmp_s_{i}_{j}.wav")
@@ -503,7 +544,12 @@ class VocalSwapAI:
                         review = (orig_vocals[c_s:s_ms] + take + orig_vocals[e_ms:c_e]).overlay(background[c_s:c_e])
                         review.export(os.path.join(takes_dir, f"occ_{i+1}_take_{j+1}.wav"), format="wav")
                     current_takes.append(take)
-                    if os.path.exists(rep_p): os.remove(rep_p)
+                occ["take_sources"] = [t["source"] for t in info]
+                if dirty:
+                    try:
+                        takes_cache.save(cache_root, key, natural, info)
+                    except Exception as e:
+                        print(f"  [Cache] could not save takes for occurrence {i+1}: {e}")
                 if auto_select:
                     metrics[i] = current_metrics
                 results[i] = current_takes
@@ -516,9 +562,10 @@ class VocalSwapAI:
                 print(f"Error in AI worker: {e}")
                 results[task] = []
         del tts
+        carrier_lib.release_aligner()
         torch.cuda.empty_cache()
 
-    def process_audio(self, vocals_path, target, replacement, alignment_result, background_path, output_path, mode="word", interactive=False, ctx=2.0, num_takes=20, subtitle_path=None, cluster_threshold=1.0, sub_mode="mapping", map_min_score=0.5, template_search=False, cue_retranscribe=False, detect_only=False, keep_unverified="original", auto_select=False, verify_api=False, mix="full", original_audio_path=None, report_path=None, final_scan_opts=None, variants=None, variant_fuzzy=None):
+    def process_audio(self, vocals_path, target, replacement, alignment_result, background_path, output_path, mode="word", interactive=False, ctx=2.0, num_takes=20, subtitle_path=None, cluster_threshold=1.0, sub_mode="mapping", map_min_score=0.5, template_search=False, cue_retranscribe=False, detect_only=False, keep_unverified="original", auto_select=False, verify_api=False, mix="full", original_audio_path=None, report_path=None, final_scan_opts=None, variants=None, variant_fuzzy=None, carrier="off", reuse_takes=True):
         """Unified processing loop for word/phrase or full sentence replacement.
 
         Detects the target (WhisperX words, then subtitles as fallback), clusters nearby hits,
@@ -555,6 +602,11 @@ class VocalSwapAI:
                 "variant <n>" with a hidden target).
             variant_fuzzy: optional phonetic similarity threshold (0-1) to also accept transcript
                 words of 4+ characters that sound like a variant; every such hit is logged.
+            carrier: "off" (default) generates the replacement on its own; "on" synthesises it
+                inside its sentence (word mode only; see carrier.py) and cuts it out; "mix" does
+                that for half of the takes so selection can pick either kind.
+            reuse_takes: load generated takes from <output dir>/takes_cache when their
+                generation inputs are unchanged (see takes_cache.py); False regenerates them.
         Returns: list of occurrence dicts (start/end are the final, shifted positions).
         """
         variants = tv.merge_variants(target, variants)
@@ -720,6 +772,12 @@ class VocalSwapAI:
             vis = sorted({o["variant"] for o in cluster if o.get("variant") is not None})
             occ["variant"] = ", ".join(tv.variant_label(variants, k, hidden) for k in vis) or None
             occ["ref_start"], occ["ref_end"] = self._reference_window(alignment_result, c_start, c_end)
+            if carrier != "off" and mode == "word":
+                import carrier as carrier_lib
+                carrier_lib.set_backend(self.aligner_backend)
+                # The carrier context must replace the form actually spoken here (any variant).
+                spoken = variants[vis[0]] if vis else variants[0]
+                occ["carrier"] = carrier_lib.build_carrier(alignment_result, c_start, c_end, final_text, spoken, replacement)
             occurrences.append(occ)
 
         # 3. SUMMARY PHASE
@@ -750,14 +808,14 @@ class VocalSwapAI:
         final_vocals, last_end_ms, takes_dir = AudioSegment.empty(), 0, "review_takes"
         if os.path.exists(takes_dir): shutil.rmtree(takes_dir)
         os.makedirs(takes_dir, exist_ok=True)
-        task_queue, results, metrics = Queue(), {}, {}
+        task_queue, results, metrics, force_regen = Queue(), {}, {}, set()
         shifts, volumes, f_pads, b_pads = {i: 0 for i in range(len(occurrences))}, {i: 0 for i in range(len(occurrences))}, {i: 0 for i in range(len(occurrences))}, {i: 0 for i in range(len(occurrences))}
         
         if replacement.lower() != "silence":
             print(f"Starting generation of {num_takes} takes...")
             temp_work_dir = os.path.dirname(output_path)
             for i in range(len(occurrences)): task_queue.put(i)
-            worker = threading.Thread(target=self._generation_worker, args=(task_queue, results, takes_dir, orig_vocals, background, occurrences, replacement, interactive, num_takes, ctx_ms, shifts, volumes, f_pads, b_pads, temp_work_dir, auto_select, metrics), daemon=True)
+            worker = threading.Thread(target=self._generation_worker, args=(task_queue, results, takes_dir, orig_vocals, background, occurrences, replacement, interactive, num_takes, ctx_ms, shifts, volumes, f_pads, b_pads, temp_work_dir, auto_select, metrics, carrier, reuse_takes, force_regen), daemon=True)
             worker.start()
 
         for i, occ in enumerate(occurrences):
@@ -807,6 +865,7 @@ class VocalSwapAI:
                                 
                                 # Regenerate takes with new settings
                                 del results[i]
+                                force_regen.add(i)  # new takes, not the cached ones
                                 task_queue.put(i)
                                 import time
                                 while i not in results: time.sleep(0.5)
@@ -856,14 +915,15 @@ class VocalSwapAI:
     def _write_report(self, report_path, occurrences):
         """Writes detections, unresolved subtitle hits, per-take metrics and choices as JSON.
 
-        The occurrence text is omitted when the target is hidden (--hide-target).
+        The occurrence text and carrier sentence are omitted when the target is hidden
+        (--hide-target).
         """
         if not report_path:
             return
         import json
         clean = lambda v: float(v) if isinstance(v, (np.floating,)) else v
         with open(report_path, "w") as f:
-            json.dump({"occurrences": [{k: clean(v) for k, v in o.items() if k != "text" or not getattr(self, "display_target", None)}
+            json.dump({"occurrences": [{k: clean(v) for k, v in o.items() if k not in ("text", "carrier") or not getattr(self, "display_target", None)}
                                        for o in occurrences],
                        "unresolved_subtitle_hits": getattr(self, "unresolved", []),
                        **({"final_scan": self.final_scan_report} if getattr(self, "final_scan_report", None) else {})},
