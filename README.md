@@ -124,7 +124,7 @@ change, so the rest of the track is not touched by the vocal separation.
 | `--sub-mode` | `mapping` (AI precision), `raw` (exact subtitle timing) or `locate` (subtitles in another language: cues containing the target are only time windows that get re-transcribed; needs `--whisper-backend api`). Cues match the target verbatim or by a word that sounds like it (nicknames, baby talk). |
 | `--cluster` | Threshold in seconds to group nearby words (Default: 1.0s). |
 | `--takes` | Number of AI takes to generate per replacement (Default: 20). |
-| `--no-reuse` | Force re-extraction and ignore caches. |
+| `--no-reuse` | Force re-extraction and ignore caches, including cached takes. Without it, generated takes are stored in `temp_data/<video>/takes_cache/` and reused on reruns whose generation inputs are unchanged, so selection-only options (`--verify-api`, `--keep-unverified`, ...) can be changed cheaply. |
 | `--language` | Language of the edited speech (ISO 639-1), used for alignment, TTS and transcription. Default: `en`. |
 | `--audio-track` | Edit only this audio track (index or language tag such as `spa`); everything else is copied. |
 | `--whisper-backend` | `local` (WhisperX here) or `api` (OpenAI-compatible endpoint from `WHISPER_API_BASE`, `WHISPER_API_KEY`, `WHISPER_API_MODEL`). |
@@ -137,6 +137,7 @@ change, so the rest of the track is not touched by the vocal separation.
 | `--detect-only` | Stop after detection and write the report; use it to review hits before generating. |
 | `--mix` | `full` (rebuild the track from stems) or `splice` (replace only the changed windows). |
 | `--report` | JSON with detections, per-take metrics and the chosen take. |
+| `--carrier` | Word mode: `on` synthesises the replacement inside its sentence (e.g. "Rex, come here" becomes "Max, come here") and cuts it out by forced alignment, for more natural prosody; `mix` does this for half of the takes; `off` (default) generates the replacement alone. The report records each take's source (`take_sources`). |
 
 ## Interactive Menu Controls
 

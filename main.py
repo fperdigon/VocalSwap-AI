@@ -20,7 +20,7 @@ def main():
     parser.add_argument("--takes", type=int, default=20, help="Number of takes to generate in interactive mode (default: 20)")
     parser.add_argument("--cluster", type=float, default=1.0, help="Group nearby occurrences within this many seconds (default: 1.0)")
     parser.add_argument("--sub-mode", choices=["mapping", "raw", "locate"], default="mapping", help="How to use subtitles if Whisper misses a word: 'mapping' (AI alignment), 'raw' (subtitle timestamps) or 'locate' (subtitles in another language: each cue with the target is only a time window to re-transcribe; needs --whisper-backend api). Default: mapping")
-    parser.add_argument("--no-reuse", action="store_true", help="Force re-extraction and re-separation of audio (ignore caches)")
+    parser.add_argument("--no-reuse", action="store_true", help="Force re-extraction and re-separation of audio and regeneration of takes (ignore caches)")
     parser.add_argument("--language", default="en", help="ISO 639-1 language of the speech being edited, used for alignment, TTS and transcription (default: en)")
     parser.add_argument("--audio-track", help="Edit only this audio track: index (0, 1, ...) or language tag (e.g. spa). Other tracks, video and subtitles are copied untouched")
     parser.add_argument("--whisper-backend", choices=["local", "api"], default="local", help="'local' runs WhisperX here; 'api' uses an OpenAI-compatible endpoint from WHISPER_API_BASE / WHISPER_API_KEY / WHISPER_API_MODEL")
@@ -35,6 +35,7 @@ def main():
     parser.add_argument("--keep-unverified", choices=["original", "silence", "best"], default="original", help="With --verify-api: when no take is understood in context, keep the original audio (default), mute the voice keeping the background (silence), or use the best take anyway")
     parser.add_argument("--detect-only", action="store_true", help="Only detect and report occurrences (no generation, no output file)")
     parser.add_argument("--report", help="Write detections, per-take metrics and choices to this JSON file")
+    parser.add_argument("--carrier", choices=["off", "on", "mix"], default="off", help="Word mode: synthesise the replacement inside its own sentence and cut it out ('on'), for half of the takes ('mix'), or on its own ('off', default)")
     
     args = parser.parse_args()
     
@@ -126,7 +127,9 @@ def main():
             verify_api=args.verify_api,
             mix=args.mix,
             original_audio_path=native_path,
-            report_path=args.report
+            report_path=args.report,
+            carrier=args.carrier,
+            reuse_takes=reuse
         )
         
         if args.detect_only:
