@@ -129,14 +129,18 @@ change, so the rest of the track is not touched by the vocal separation.
 | `--audio-track` | Edit only this audio track (index or language tag such as `spa`); everything else is copied. |
 | `--whisper-backend` | `local` (WhisperX here) or `api` (OpenAI-compatible endpoint from `WHISPER_API_BASE`, `WHISPER_API_KEY`, `WHISPER_API_MODEL`). |
 | `--subs`, `--subs-offset` | External SRT for the subtitle fallback, shifted by the given seconds. |
-| `--target-file`, `--hide-target` | Read the target from a file and keep it out of logs and the report. |
+| `--target-file`, `--hide-target` | Read the target from a file and keep it out of logs and the report. The file may list spelling variants, one per line (blank lines and `#` comments ignored); the first is the canonical target, and all are replaced in subtitles. |
 | `--auto-select`, `--verify-api` | Choose takes automatically by pitch/cadence similarity; with `--verify-api` each take is spliced into its sentence and accepted only if the replacement is heard and the target is not. |
 | `--keep-unverified` | With `--verify-api`, when no take passes: `original` (keep the old audio), `silence` (mute the voice, keep the background) or `best`. |
 | `--map-min-score` | Minimum alignment score for a word placed from subtitles (default 0.5). |
 | `--template-search` | For subtitle hits that cannot be aligned, search the word acoustically using confirmed occurrences. |
 | `--detect-only` | Stop after detection and write the report; use it to review hits before generating. |
 | `--mix` | `full` (rebuild the track from stems) or `splice` (replace only the changed windows). |
-| `--report` | JSON with detections, per-take metrics and the chosen take. |
+| `--report` | JSON with detections, per-take metrics and the chosen take (plus `subtitle_edits` when subtitles are edited). |
+| `--edit-subs FILE[:LANG[:TITLE]]` | Edit an external SRT (target -> replacement, case-preserving, tags kept) and add it as a subtitle track of the output. Repeatable. `--edit-subs-offset` shifts its timestamps. |
+| `--edit-embedded-subs` | Edit every text-based subtitle track of the input (subrip/ass/mov_text, converted to SRT) and replace them in the output with the same language, title and flags. Bitmap tracks (PGS/VobSub) are copied and a warning says they were not edited. |
+| `--subs-phonetic T` | With subtitle editing, also replace single words (4+ letters) that sound like the target (similarity 0-1, e.g. `0.85`). |
+| `--review-dir DIR` | Write before/after MP3 clips (mono downmix) around each changed occurrence plus an offline `index.html` with two players per row. |
 
 ## Interactive Menu Controls
 
