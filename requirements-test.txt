@@ -1,0 +1,9 @@
+# Light dependencies for the unit tests (no GPU, no model downloads).
+# The heavy modules (torch, whisperx, TTS, demucs) are stubbed in tests/conftest.py.
+pytest
+numpy<2
+scipy
+soundfile
+pydub
+requests
+librosa==0.11.0
