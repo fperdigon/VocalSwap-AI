@@ -136,6 +136,8 @@ change, so the rest of the track is not touched by the vocal separation.
 | `--template-search` | For subtitle hits that cannot be aligned, search the word acoustically using confirmed occurrences. |
 | `--detect-only` | Stop after detection and write the report; use it to review hits before generating. |
 | `--mix` | `full` (rebuild the track from stems) or `splice` (replace only the changed windows). |
+| `--final-scan` | `off` (default), `report` or `mute`: re-transcribe the finished track, find leftover target occurrences (single words and 2-3 joined words, fuzzy and phonetic; every line of a multi-line target file is a variant) and, with `mute`, replace them with the background stem (max 3 passes). Result in the `final_scan` section of `--report`. |
+| `--final-scan-threshold` | Similarity 0-1 for a leftover hit (default 0.8). |
 | `--report` | JSON with detections, per-take metrics and the chosen take. |
 
 ## Interactive Menu Controls

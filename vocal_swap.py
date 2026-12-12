@@ -481,7 +481,7 @@ class VocalSwapAI:
         del tts
         torch.cuda.empty_cache()
 
-    def process_audio(self, vocals_path, target, replacement, alignment_result, background_path, output_path, mode="word", interactive=False, ctx=2.0, num_takes=20, subtitle_path=None, cluster_threshold=1.0, sub_mode="mapping", map_min_score=0.5, template_search=False, cue_retranscribe=False, detect_only=False, keep_unverified="original", auto_select=False, verify_api=False, mix="full", original_audio_path=None, report_path=None):
+    def process_audio(self, vocals_path, target, replacement, alignment_result, background_path, output_path, mode="word", interactive=False, ctx=2.0, num_takes=20, subtitle_path=None, cluster_threshold=1.0, sub_mode="mapping", map_min_score=0.5, template_search=False, cue_retranscribe=False, detect_only=False, keep_unverified="original", auto_select=False, verify_api=False, mix="full", original_audio_path=None, report_path=None, final_scan_opts=None):
         """Unified processing loop for word/phrase or full sentence replacement.
 
         Detects the target (WhisperX words, then subtitles as fallback), clusters nearby hits,
@@ -508,6 +508,9 @@ class VocalSwapAI:
             detect_only: stop after detection, write the report and return the occurrences.
             template_search: for subtitle hits that could not be mapped, look for the target
                 acoustically, by comparing the cue's audio with confirmed occurrences.
+            final_scan_opts: None (off) or a dict {"mode": "report"|"mute", "threshold", "backend",
+                "model", "prompt"}; after the final audio is written, the whole track is
+                re-transcribed and residual target hits are listed (and muted) by final_scan.py.
         Returns: list of occurrence dicts (start/end are the final, shifted positions).
         """
         shown = getattr(self, "display_target", None) or target
@@ -778,6 +781,17 @@ class VocalSwapAI:
         if mix == "splice":
             final_audio = self._splice(original_audio_path, final_audio, occurrences)
         final_audio.export(output_path, format="wav")
+        self.final_scan_report = None
+        if final_scan_opts and final_scan_opts.get("mode", "off") != "off":
+            import final_scan
+            print("\nFinal scan of the edited track...")
+            self.final_scan_report = final_scan.run_final_scan(
+                output_path, background_path, output_path, target, replacement=replacement,
+                mode=final_scan_opts["mode"], threshold=final_scan_opts.get("threshold", 0.8),
+                hide_target=bool(getattr(self, "display_target", None)), language=self.language,
+                backend=final_scan_opts.get("backend", "local"), model_name=final_scan_opts.get("model", "base"),
+                prompt=final_scan_opts.get("prompt"), device=self.device,
+                clean=self._clean_word, phonetic=self._phonetic)
         self._write_report(report_path, occurrences)
         return occurrences
 
@@ -793,7 +807,9 @@ class VocalSwapAI:
         with open(report_path, "w") as f:
             json.dump({"occurrences": [{k: clean(v) for k, v in o.items() if k != "text" or not getattr(self, "display_target", None)}
                                        for o in occurrences],
-                       "unresolved_subtitle_hits": getattr(self, "unresolved", [])}, f, indent=1, default=str)
+                       "unresolved_subtitle_hits": getattr(self, "unresolved", []),
+                       **({"final_scan": self.final_scan_report} if getattr(self, "final_scan_report", None) else {})},
+                      f, indent=1, default=str)
 
     def _mapping_plausible(self, hit, alignment_result, target, min_score):
         """Sanity check for a word placed by forcing subtitle text onto the audio.
