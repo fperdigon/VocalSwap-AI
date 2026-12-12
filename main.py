@@ -3,6 +3,7 @@ import os
 import shutil
 import glob
 from vocal_swap import VocalSwapAI
+from subs_edit import parse_target_variants, build_subtitle_output, add_to_report
 
 def main():
     parser = argparse.ArgumentParser(description="VocalSwap AI: Replace words or full sentences in a video using AI voice cloning.")
@@ -37,15 +38,25 @@ def main():
     parser.add_argument("--final-scan", choices=["off", "report", "mute"], default="off", help="After editing, re-transcribe the finished track and look for leftover target occurrences: 'report' lists them (stdout + report), 'mute' also replaces them with the background stem, up to 3 passes (default: off)")
     parser.add_argument("--final-scan-threshold", type=float, default=0.8, help="Similarity (0-1) for a word or word group to count as a leftover target (default: 0.8)")
     parser.add_argument("--report", help="Write detections, per-take metrics and choices to this JSON file")
+    parser.add_argument("--edit-subs", action="append", default=[], metavar="FILE[:LANG[:TITLE]]", help="Edit this external SRT (target -> replacement) and add it to the output as a subtitle track; repeatable")
+    parser.add_argument("--edit-subs-offset", type=float, default=0.0, help="Seconds added to every cue of the --edit-subs files (default: 0)")
+    parser.add_argument("--edit-embedded-subs", action="store_true", help="Edit every text-based subtitle track of the input (subrip/ass/mov_text) and replace them in the output, keeping language, title and flags; bitmap tracks are copied with a warning")
+    parser.add_argument("--subs-phonetic", type=float, metavar="THRESHOLD", help="With subtitle editing, also replace single words that sound like the target (similarity 0-1, e.g. 0.85)")
+    parser.add_argument("--review-dir", help="Write before/after MP3 clips and an offline index.html for every change to this folder")
     
     args = parser.parse_args()
     
     if args.target_file:
         with open(args.target_file, encoding="utf-8") as f:
-            args.target = f.read().strip()
+            variants = parse_target_variants(f.read())   # one variant per line, first is canonical
+        args.target = variants[0] if variants else ""
     if not args.target:
         print("Error: provide --target or --target-file.")
         return
+    if args.target_file:
+        target_variants = variants
+    else:
+        target_variants = [args.target]
     if not args.replacement and not args.silence:
         print("Error: You must provide either --replacement text or use the --silence flag.")
         return
@@ -140,6 +151,12 @@ def main():
 
         # 6. Remux Video and Update Subtitles
         print("\n[Step 6/6] Finalizing video: Combining new audio with original video...")
+        edit_subs = bool(args.edit_subs or args.edit_embedded_subs)
+        final_output = args.output
+        if edit_subs:
+            # Build the audio-edited video first, then rebuild its subtitle tracks into the real output
+            stage_output = os.path.join(temp_dir, "stage_av" + os.path.splitext(args.output)[1])
+            args.output = stage_output
         if track is not None:
             # Only the chosen audio track changes; embedded subtitles are copied as they are
             replacer.remux_replace_track(args.video, final_audio_path, track, args.output)
@@ -150,6 +167,21 @@ def main():
                 modified_srt = replacer.generate_modified_subtitles(sub_file, args.target, args.replacement, modified_srt_path)
             replacer.remux_video(args.video, final_audio_path, args.output, new_subtitle_path=modified_srt)
         
+        if edit_subs:
+            args.output = final_output
+            entries = build_subtitle_output(stage_output, args.video, final_output, target_variants, args.replacement,
+                                            os.path.join(temp_dir, "subs_edit"), external=args.edit_subs,
+                                            edit_embedded=args.edit_embedded_subs, external_offset=args.edit_subs_offset,
+                                            phonetic_threshold=args.subs_phonetic)
+            for e in entries:
+                print(f"Subtitle track {e['track']}: {e['replacements']} replacement(s)")
+            add_to_report(args.report, entries)
+
+        if args.review_dir:
+            from review import export_review
+            index = export_review(native_path or audio_path, final_audio_path, occurrences, args.review_dir)
+            print(f"Review page: {index}")
+
         # 7. Extract Snippets
         snippet_dir = os.path.join(os.path.dirname(args.output), "change_snippets")
         # Extract original and final comparison
