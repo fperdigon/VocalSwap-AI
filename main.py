@@ -6,6 +6,13 @@ from vocal_swap import VocalSwapAI
 from subs_edit import parse_target_variants, build_subtitle_output, add_to_report
 
 def main():
+    """Command-line entry point: parses the options and runs the whole pipeline.
+
+    Steps: extract the audio (for a track with more than 2 channels and --surround centre, only
+    its centre channel), separate vocals, transcribe and align, generate and merge replacements,
+    then remux (surround: splice the processed centre into the original multichannel PCM and
+    re-encode only that track). Writes --output, change snippets and the optional --report.
+    """
     parser = argparse.ArgumentParser(description="VocalSwap AI: Replace words or full sentences in a video using AI voice cloning.")
     parser.add_argument("--mode", choices=["word", "sentence"], default="word", help="Replacement mode: 'word' or 'sentence' (default: word)")
     parser.add_argument("--video", required=True, help="Path to the input video file")
@@ -43,7 +50,10 @@ def main():
     parser.add_argument("--edit-embedded-subs", action="store_true", help="Edit every text-based subtitle track of the input (subrip/ass/mov_text) and replace them in the output, keeping language, title and flags; bitmap tracks are copied with a warning")
     parser.add_argument("--subs-phonetic", type=float, metavar="THRESHOLD", help="With subtitle editing, also replace single words that sound like the target (similarity 0-1, e.g. 0.85)")
     parser.add_argument("--review-dir", help="Write before/after MP3 clips and an offline index.html for every change to this folder")
-    
+    parser.add_argument("--surround", choices=["centre", "downmix"], default="centre", help="Tracks with more than 2 channels (5.1, 7.1): 'centre' edits only the dialogue channel FC and splices it back into the original multichannel audio (default); 'downmix' is the old behaviour (analyse and rebuild the track from a stereo downmix)")
+    parser.add_argument("--surround-bleed", choices=["keep", "duck"], default="keep", help="Surround: 'keep' leaves FL/FR untouched (default); 'duck' attenuates FL/FR inside each changed window to mask dialogue bleeding into the fronts")
+    parser.add_argument("--surround-duck-db", type=float, default=12.0, help="Surround: attenuation of FL/FR in dB with --surround-bleed duck (default: 12)")
+
     args = parser.parse_args()
     
     if args.target_file:
@@ -81,12 +91,31 @@ def main():
             replacer.display_target = "<hidden>"
         track = replacer.resolve_audio_track(args.video, args.audio_track) if args.audio_track is not None else None
         
+        # Surround (>2 channels): only the centre channel is analysed and edited (see surround.py)
+        surround_info = None
+        if args.surround == "centre":
+            import surround
+            surround_info = surround.probe_track(args.video, track or 0)
+            if surround_info["channels"] <= 2:
+                surround_info = None
+            else:
+                if track is None:
+                    print("Surround track: only this audio track is replaced; video, other tracks and subtitles are copied")
+                    track = 0
+                if args.mix == "full":
+                    print("Surround track: splicing the centre channel only inside the changed windows (--mix ignored)")
+
         # 1. Extract Audio
         print("\n[Step 1/6] Extracting audio from video...")
-        audio_path = os.path.join(temp_dir, f"original_audio{'' if track is None else f'_a{track}'}.wav")
-        replacer.extract_audio(args.video, audio_path, reuse=reuse, stream=track or 0)
         native_path = None
-        if args.mix == "splice":
+        if surround_info:
+            audio_path = os.path.join(temp_dir, f"centre_a{track}_stereo.wav")
+            surround.extract_centre(args.video, track, surround_info, os.path.join(temp_dir, f"centre_a{track}.wav"),
+                                    audio_path, reuse=reuse)
+        else:
+            audio_path = os.path.join(temp_dir, f"original_audio{'' if track is None else f'_a{track}'}.wav")
+            replacer.extract_audio(args.video, audio_path, reuse=reuse, stream=track or 0)
+        if args.mix == "splice" and not surround_info:
             native_path = os.path.join(temp_dir, f"native_a{track or 0}.wav")
             if not (reuse and os.path.exists(native_path)):
                 import subprocess
@@ -137,7 +166,7 @@ def main():
             cue_retranscribe=(args.whisper_backend == "api"),
             auto_select=args.auto_select,
             verify_api=args.verify_api,
-            mix=args.mix,
+            mix="full" if surround_info else args.mix,
             original_audio_path=native_path,
             report_path=args.report,
             final_scan_opts=None if args.final_scan == "off" else {
@@ -157,7 +186,18 @@ def main():
             # Build the audio-edited video first, then rebuild its subtitle tracks into the real output
             stage_output = os.path.join(temp_dir, "stage_av" + os.path.splitext(args.output)[1])
             args.output = stage_output
-        if track is not None:
+        if surround_info:
+            # The processed centre goes back into the original multichannel PCM, windows only
+            native_raw = surround.extract_native_pcm(args.video, track, surround_info,
+                                                     os.path.join(temp_dir, f"native_a{track}.s16le"), reuse=reuse)
+            spliced_raw = os.path.join(temp_dir, f"final_a{track}.s16le")
+            s_report = surround.splice_centre(native_raw, surround_info, final_audio_path, occurrences, spliced_raw,
+                                              bleed=args.surround_bleed, duck_db=args.surround_duck_db)
+            s_report["encode"] = surround.remux_replace_surround(args.video, spliced_raw, track, surround_info, args.output)
+            surround.add_to_report(args.report, s_report)
+            for raw in (spliced_raw, native_raw):  # several GB for a feature-length 7.1 track; cheap to redo
+                os.remove(raw)
+        elif track is not None:
             # Only the chosen audio track changes; embedded subtitles are copied as they are
             replacer.remux_replace_track(args.video, final_audio_path, track, args.output)
         else:

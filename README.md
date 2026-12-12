@@ -111,6 +111,30 @@ written to `--report`.
 **`--mix splice`** copies the original track and only replaces short crossfaded windows around each
 change, so the rest of the track is not touched by the vocal separation.
 
+### 8. Editing a 5.1 / 7.1 track (surround)
+Tracks with more than two channels are edited through their dialogue (centre, FC) channel only:
+```bash
+python main.py --video movie.mkv --audio-track eng --target "old name" --replacement "new name" \
+  --auto-select --surround-bleed duck --report report.json --output movie_new.mkv
+```
+- The centre channel is extracted at the native rate (and duplicated to stereo for Demucs);
+  separation, transcription and voice generation run on it.
+- The processed centre is spliced back into the original multichannel PCM only inside the changed
+  windows (same margins and crossfades as `--mix splice`; `--mix` is ignored for surround). Every
+  other channel is bit-identical; outside the windows the whole track is.
+- Dialogue often bleeds into the front left/right speakers. `--surround-bleed duck` attenuates FL/FR
+  by `--surround-duck-db` (default 12 dB) inside each window, with the same crossfades, to mask the
+  original word there. The default `keep` leaves them untouched. The log and the report's `surround`
+  section list the channels that were touched.
+- Only the edited track is re-encoded, with its layout, sample rate, language, title and disposition:
+  AC-3 -> AC-3 (448k-640k), E-AC-3 -> E-AC-3 (>= 640k), AAC -> AAC (>= 384k for 5.1, >= 768k for 7.1),
+  FLAC/PCM -> the same. ffmpeg's DTS encoder is experimental, so DTS (and TrueHD) become E-AC-3 640k;
+  ffmpeg's AC-3/E-AC-3 encoders stop at 5.1, so a 7.1 track that would need them becomes AAC 7.1 768k.
+  The log and the report say when the codec changed. For AC-3/E-AC-3 the original dialnorm is read
+  from the bitstream and passed to the encoder (encoder default -31 dB if it cannot be read).
+- Layouts without a centre channel (quad, 2.1) are refused. `--surround downmix` restores the old
+  behaviour: the track is analysed and rebuilt from a stereo downmix (`--mix splice` is not supported there).
+
 ## Key Arguments
 
 | Argument | Description |
@@ -138,11 +162,13 @@ change, so the rest of the track is not touched by the vocal separation.
 | `--mix` | `full` (rebuild the track from stems) or `splice` (replace only the changed windows). |
 | `--final-scan` | `off` (default), `report` or `mute`: re-transcribe the finished track, find leftover target occurrences (single words and 2-3 joined words, fuzzy and phonetic; every line of a multi-line target file is a variant) and, with `mute`, replace them with the background stem (max 3 passes). Result in the `final_scan` section of `--report`. |
 | `--final-scan-threshold` | Similarity 0-1 for a leftover hit (default 0.8). |
-| `--report` | JSON with detections, per-take metrics and the chosen take (plus `subtitle_edits` when subtitles are edited). |
+| `--report` | JSON with detections, per-take metrics and the chosen take. |
 | `--edit-subs FILE[:LANG[:TITLE]]` | Edit an external SRT (target -> replacement, case-preserving, tags kept) and add it as a subtitle track of the output. Repeatable. `--edit-subs-offset` shifts its timestamps. |
 | `--edit-embedded-subs` | Edit every text-based subtitle track of the input (subrip/ass/mov_text, converted to SRT) and replace them in the output with the same language, title and flags. Bitmap tracks (PGS/VobSub) are copied and a warning says they were not edited. |
 | `--subs-phonetic T` | With subtitle editing, also replace single words (4+ letters) that sound like the target (similarity 0-1, e.g. `0.85`). |
 | `--review-dir DIR` | Write before/after MP3 clips (mono downmix) around each changed occurrence plus an offline `index.html` with two players per row. |
+| `--surround` | Tracks with more than 2 channels: `centre` (edit FC only and splice it into the original multichannel audio, default) or `downmix` (old stereo behaviour). |
+| `--surround-bleed`, `--surround-duck-db` | Surround: `keep` FL/FR untouched (default) or `duck` them by the given dB (default 12) inside each changed window. |
 
 ## Interactive Menu Controls
 
