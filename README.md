@@ -22,7 +22,7 @@ The tool uses a multi-stage AI pipeline to ensure high-quality vocal replacement
 
 1.  **Audio Extraction ([FFmpeg](https://ffmpeg.org/))**: Extracts the source audio track from the video file into a high-fidelity WAV format.
 2.  **Vocal Separation ([Facebook Demucs](https://github.com/facebookresearch/demucs))**: Uses the `htdemucs_ft` or `htdemucs` model to isolate the speaker's vocals from background music and environmental noise.
-3.  **Transcription & Alignment ([WhisperX](https://github.com/m-bain/whisperX))**: Employs Whisper models (from `tiny` to `large-v3`) and a phoneme-based alignment model to obtain precise, word-level timestamps.
+3.  **Transcription & Alignment**: Whisper models (locally through [WhisperX](https://github.com/m-bain/whisperX), from `tiny` to `large-v3`, or an OpenAI-compatible API) transcribe the speech, and a phoneme-based forced aligner gives precise word-level timestamps. The aligner is either WhisperX's or torchaudio's multilingual MMS aligner (`--aligner`, see below), so WhisperX is optional when transcription goes through the API.
 4.  **Voice Cloning & Generation ([Coqui XTTS v2](https://huggingface.co/coqui/XTTS-v2))**: Uses the `xtts_v2` model to clone the original speaker's voice from the isolated vocals and generate the replacement text.
 5.  **Time Alignment & Normalization ([Librosa](https://librosa.org/))**: Performs time-stretching and volume normalization to ensure the generated AI voice fits perfectly within the original timing constraints.
 6.  **Final Remuxing ([FFmpeg](https://ffmpeg.org/))**: Recombines the new vocal track, the original background audio, and the original video stream (along with modified subtitles) into the final output container.
@@ -46,7 +46,11 @@ The tool uses a multi-stage AI pipeline to ensure high-quality vocal replacement
    uv venv .uv_venv
    source .uv_venv/bin/activate
    uv pip install -r requirements.txt
+   # Optional: local Whisper transcription (--whisper-backend local) and the WhisperX aligner
+   uv pip install -r requirements-local.txt
    ```
+   Without WhisperX, use `--whisper-backend api` and the torchaudio aligner (picked
+   automatically by `--aligner auto`).
 
 ## Usage Examples
 
@@ -152,6 +156,7 @@ python main.py --video movie.mkv --audio-track eng --target "old name" --replace
 | `--language` | Language of the edited speech (ISO 639-1), used for alignment, TTS and transcription. Default: `en`. |
 | `--audio-track` | Edit only this audio track (index or language tag such as `spa`); everything else is copied. |
 | `--whisper-backend` | `local` (WhisperX here) or `api` (OpenAI-compatible endpoint from `WHISPER_API_BASE`, `WHISPER_API_KEY`, `WHISPER_API_MODEL`). |
+| `--aligner` | Word-timestamp aligner: `whisperx`, `torchaudio` (MMS forced aligner from `torchaudio.pipelines.MMS_FA`, no WhisperX needed) or `auto` (WhisperX if installed, else torchaudio; also falls back to torchaudio for a language WhisperX has no alignment model for). Default: `auto`. |
 | `--subs`, `--subs-offset` | External SRT for the subtitle fallback, shifted by the given seconds. |
 | `--target-file`, `--hide-target` | Read the target from a file and keep it out of logs and the report. The file may list spelling variants, one per line (blank lines and `#` comments ignored); the first is the canonical target, and all are replaced in subtitles. |
 | `--auto-select`, `--verify-api` | Choose takes automatically by pitch/cadence similarity; with `--verify-api` each take is spliced into its sentence and accepted only if the replacement is heard and the target is not. |
@@ -184,6 +189,15 @@ When in `--interactive` mode, use these keys to fine-tune your results:
 | **`r`** | **Regenerate** all takes for the current chunk. |
 | **`n`** | **Nothing**: Keep the original audio. |
 | **`s`** | **Silence**: Mute the vocal track for this chunk. |
+
+### About the torchaudio aligner
+
+MMS knows only lower-case Latin letters and the apostrophe, so each word is romanised before
+alignment: lower-cased, accents removed (`canción` -> `cancion`, `ñ` -> `n`, `ü` -> `u`), and
+characters outside the dictionary (punctuation such as `¡ ¿ , .`) dropped while the original word
+is kept for display and matching. Words that cannot be romanised (numbers, or another script when
+neither `uroman` nor `unidecode` is installed) are covered by a wildcard token and reported without
+timing, as WhisperX does. Japanese and Chinese are aligned per character.
 
 ## Temporary Files
 All intermediate data (cached vocals, AI takes, alignment JSONs) are stored in `temp_data/<video_name>/`. The root directory remains clean.

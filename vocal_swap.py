@@ -24,12 +24,9 @@ warnings.filterwarnings("ignore")
 logging.getLogger("lightning.pytorch").setLevel(logging.ERROR)
 logging.getLogger("torchcodec").setLevel(logging.ERROR)
 
-# Import WhisperX with stderr redirected to hide non-fatal FFmpeg library warnings
-with contextlib.redirect_stderr(open(os.devnull, "w")):
-    try:
-        import whisperx
-    except ImportError:
-        import whisperx
+# Word alignment goes through aligner.Aligner; WhisperX is optional and imported lazily
+# (only --whisper-backend local transcription and --aligner whisperx need it).
+from aligner import Aligner, load_audio, import_whisperx
 
 # Automatically agree to Coqui TTS license
 os.environ["COQUI_TOS_AGREED"] = "1"
@@ -40,23 +37,38 @@ class VocalSwapAI:
     
     This class coordinates the entire AI pipeline:
     1. Audio extraction and vocal/background separation (Demucs).
-    2. Transcription and precise word-level alignment (WhisperX).
+    2. Transcription and precise word-level alignment (WhisperX or torchaudio MMS, see aligner.py).
     3. Multi-tiered detection (AI, Subtitle Mapping, Subtitle Fallback).
     4. Voice cloning and generation (Coqui XTTS v2).
     5. Seamless audio merging and final video remuxing (FFmpeg).
     """
     
-    def __init__(self, device="cuda" if torch.cuda.is_available() else "cpu", language="en"):
+    def __init__(self, device="cuda" if torch.cuda.is_available() else "cpu", language="en", aligner="auto"):
         """Initializes the AI engine.
 
         Args:
             device: computation device ("cuda" or "cpu").
             language: ISO 639-1 code of the speech being edited; used for alignment, TTS and
                 API transcription (default "en", the original behaviour).
+            aligner: word-alignment backend, "auto" (WhisperX if installed, else torchaudio
+                MMS), "whisperx" or "torchaudio" (see aligner.py).
         """
         self.device = device
         self.language = language
+        self.aligner_backend = aligner
+        self._aligners = {}
         print(f"Using device: {self.device}, language: {self.language}")
+
+    def get_aligner(self, language=None):
+        """Returns the cached Aligner for a language (default: self.language), creating it once.
+
+        Returns: aligner.Aligner; its model loads on first align() and is freed by release().
+        """
+        language = language or self.language
+        if language not in self._aligners:
+            self._aligners[language] = Aligner(language, self.device, self.aligner_backend)
+            print(f"  - Word aligner for '{language}': {self._aligners[language].backend}")
+        return self._aligners[language]
 
     def probe_audio_streams(self, video_path):
         """Lists the audio streams of a file.
@@ -311,18 +323,22 @@ class VocalSwapAI:
             backend: "local" runs WhisperX on this machine (original behaviour); "api" sends
                 the audio to an OpenAI-compatible endpoint configured through WHISPER_API_*
                 environment variables (see whisper_api.py). Word timestamps always come from
-                the local WhisperX alignment model.
+                the local aligner (self.aligner_backend: WhisperX or torchaudio MMS).
             prompt: optional decoder prompt for the API backend.
-        Returns: WhisperX alignment result (dict with "segments", each with "words").
+        Returns: alignment result in the WhisperX shape (dict with "segments", each with "words").
+            The cache file name includes the aligner backend unless it is WhisperX (whose name
+            is unchanged so existing caches are reused).
         """
         import json
         tag = "api" if backend == "api" else model_name
-        cache_path = os.path.join(os.path.dirname(vocals_path), f"alignment_{tag}_{self.language}.json")
+        al = self.get_aligner()
+        suffix = "" if al.backend == "whisperx" else f"_{al.backend}"
+        cache_path = os.path.join(os.path.dirname(vocals_path), f"alignment_{tag}_{self.language}{suffix}.json")
         if reuse and os.path.exists(cache_path):
-            print(f"Reusing existing WhisperX alignment from cache...")
+            print(f"Reusing existing word alignment from cache...")
             with open(cache_path, 'r') as f: return json.load(f)
 
-        audio = whisperx.load_audio(vocals_path)
+        audio = load_audio(vocals_path)
         if backend == "api":
             import whisper_api
             print("Transcribing through the Whisper API endpoint...")
@@ -332,16 +348,16 @@ class VocalSwapAI:
             compute_type = "float32" if self.device == "cuda" else "int8"
             print(f"Transcribing and aligning with WhisperX...")
             print(f"  - Model: {model_name}, Precision: {compute_type}")
+            whisperx = import_whisperx()
             model = whisperx.load_model(model_name, self.device, compute_type=compute_type)
             result = model.transcribe(audio, batch_size=4, language=self.language)
 
-        # Load second alignment model for word-level timestamps
-        model_a, metadata = whisperx.load_align_model(language_code=self.language, device=self.device)
-        result = whisperx.align(result["segments"], model_a, metadata, audio, self.device, return_char_alignments=False)
+        # Word-level timestamps from the forced aligner
+        del model
+        result = al.align(result["segments"], audio)
 
         with open(cache_path, 'w') as f: json.dump(result, f, indent=2)
-        del model, model_a
-        torch.cuda.empty_cache()
+        al.release()
         return result
 
     @staticmethod
@@ -536,7 +552,7 @@ class VocalSwapAI:
         if subtitle_path:
             print(f"Checking subtitles for missing instances (Sub-mode: {sub_mode})...")
             sub_segments = self.parse_subtitles(subtitle_path)
-            model_a, metadata, audio_aligned = None, None, None
+            aligner, audio_aligned = None, None
             unresolved = []
             for sub in sub_segments:
                 if self._cue_has_target(sub["text"], target):
@@ -544,10 +560,11 @@ class VocalSwapAI:
                         method = "Subtitle Fallback (Raw)"
                         
                         if sub_mode in ("mapping", "locate"):
-                            if model_a is None:
+                            if aligner is None:
                                 print(f"  - Loading alignment model for subtitle mapping...")
-                                model_a, metadata = whisperx.load_align_model(language_code=self.language, device=self.device)
-                                audio_aligned = whisperx.load_audio(vocals_path)
+                                aligner = self.get_aligner()
+                                aligner.load()  # outside the silenced try below, so load errors surface
+                                audio_aligned = load_audio(vocals_path)
                             # "locate": the subtitles are in another language, so their text cannot be
                             # aligned to this audio; cues are only used as time windows to re-transcribe.
                             if sub_mode == "mapping":
@@ -557,7 +574,7 @@ class VocalSwapAI:
                                     try:
                                         temp_seg = [{"text": sub["text"], "start": max(0.0, sub["start"] - pad), "end": sub["end"] + pad}]
                                         with contextlib.redirect_stdout(open(os.devnull, "w")):
-                                            align_res = whisperx.align(temp_seg, model_a, metadata, audio_aligned, self.device)
+                                            align_res = aligner.align(temp_seg, audio_aligned)
                                     except Exception:
                                         continue
                                     segs_al = align_res.get("segments") or []
@@ -580,7 +597,7 @@ class VocalSwapAI:
                                     o["start"] >= sub["start"] - 0.5 and o["end"] <= sub["end"] + 0.5 for o in raw_occurrences):
                                 continue  # the transcript already found the word inside this cue
                             if mode == "word" and method.startswith("Subtitle Fallback") and cue_retranscribe:
-                                hit = self._retranscribe_cue(sub, target, model_a, metadata, audio_aligned,
+                                hit = self._retranscribe_cue(sub, target, aligner, audio_aligned,
                                                              pad=2.0 if sub_mode == "locate" else 1.0)
                                 if hit:
                                     sub["start"], sub["end"] = hit["start"], hit["end"]
@@ -597,9 +614,8 @@ class VocalSwapAI:
                         if any(sub["start"] < occ["end"] + 0.1 and sub["end"] > occ["start"] - 0.1 for occ in raw_occurrences):
                             continue
                         raw_occurrences.append({"start": sub["start"], "end": sub["end"], "method": method, "text": sub["text"] if mode == "sentence" else None})
-            if model_a:
-                del model_a
-                torch.cuda.empty_cache()
+            if aligner:
+                aligner.release()
             raw_occurrences.sort(key=lambda x: x["start"])
             if unresolved and template_search and mode == "word":
                 found = self._template_search(vocals_path, raw_occurrences, unresolved)
@@ -887,11 +903,12 @@ class VocalSwapAI:
             w = w.replace(a, b)
         return re.sub(r"(.)\1+", r"\1", w)
 
-    def _retranscribe_cue(self, sub, target, model_a, metadata, audio, pad=1.0, threshold=0.7):
+    def _retranscribe_cue(self, sub, target, aligner, audio, pad=1.0, threshold=0.7):
         """Finds the target inside one subtitle cue by transcribing only that stretch of audio.
 
         The cue (+/- pad s) is cut from the 16 kHz vocals, sent to the Whisper API, and the
-        returned segments are force-aligned for word times. A word (or up to three consecutive
+        returned segments are force-aligned for word times with `aligner` (an aligner.Aligner;
+        `audio` is the whole 16 kHz vocals array). A word (or up to three consecutive
         words joined, e.g. a name heard as two words) matches if it equals the target or reaches
         `threshold` similarity. Returns {"start", "end", "fuzzy"} in absolute seconds, or None.
         """
@@ -911,7 +928,7 @@ class VocalSwapAI:
             return None
         try:
             with contextlib.redirect_stdout(open(os.devnull, "w")):
-                al = whisperx.align(segs, model_a, metadata, audio, self.device)
+                al = aligner.align(segs, audio)
         except Exception:
             return None
         words = [w for sg in al.get("segments", []) for w in sg.get("words", []) if "start" in w]

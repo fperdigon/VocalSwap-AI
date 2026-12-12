@@ -32,6 +32,7 @@ def main():
     parser.add_argument("--language", default="en", help="ISO 639-1 language of the speech being edited, used for alignment, TTS and transcription (default: en)")
     parser.add_argument("--audio-track", help="Edit only this audio track: index (0, 1, ...) or language tag (e.g. spa). Other tracks, video and subtitles are copied untouched")
     parser.add_argument("--whisper-backend", choices=["local", "api"], default="local", help="'local' runs WhisperX here; 'api' uses an OpenAI-compatible endpoint from WHISPER_API_BASE / WHISPER_API_KEY / WHISPER_API_MODEL")
+    parser.add_argument("--aligner", choices=["auto", "whisperx", "torchaudio"], default="auto", help="Word-alignment backend: 'whisperx', 'torchaudio' (MMS forced aligner, no WhisperX needed) or 'auto' (WhisperX if installed, else torchaudio). Default: auto")
     parser.add_argument("--whisper-prompt", help="Optional decoder prompt for the API backend")
     parser.add_argument("--subs", help="External SRT used for the subtitle fallback (instead of the first embedded track)")
     parser.add_argument("--subs-offset", type=float, default=0.0, help="Seconds added to every cue of --subs (to match the edited track)")
@@ -86,7 +87,7 @@ def main():
     reuse = not args.no_reuse
     
     try:
-        replacer = VocalSwapAI(language=args.language)
+        replacer = VocalSwapAI(language=args.language, aligner=args.aligner)
         if args.hide_target:
             replacer.display_target = "<hidden>"
         track = replacer.resolve_audio_track(args.video, args.audio_track) if args.audio_track is not None else None
@@ -138,7 +139,7 @@ def main():
             raise RuntimeError("Vocal separation failed to produce results.")
             
         # 4. Transcribe & Align
-        print("\n[Step 4/6] Transcribing and aligning audio with WhisperX...")
+        print("\n[Step 4/6] Transcribing and aligning audio...")
         alignment = replacer.transcribe_and_align(v_path, model_name=args.model, reuse=reuse,
                                                   backend=args.whisper_backend, prompt=args.whisper_prompt)
         
