@@ -223,7 +223,7 @@ def build_subtitle_output(base_video, original_video, output_path, variants, rep
     Args:
         base_video: video with the new audio (its subtitle tracks are kept unless edit_embedded).
         original_video: the input video (source of embedded subtitle tracks to edit).
-        output_path: final file (.mkv gets SRT tracks, otherwise mov_text).
+        output_path: final file (MP4/MOV get mov_text, WebM gets WebVTT, Matroska and the rest get SRT).
         variants, replacement, phonetic_threshold: see edit_srt.
         work_dir: scratch folder for the intermediate SRT files.
         external: iterable of 'FILE[:LANG[:TITLE]]' specs to add as new tracks.
@@ -235,7 +235,8 @@ def build_subtitle_output(base_video, original_video, output_path, variants, rep
     """
     os.makedirs(work_dir, exist_ok=True)
     report, new_files = [], []
-    scodec = "srt" if output_path.lower().endswith(".mkv") else "mov_text"
+    ext = os.path.splitext(output_path)[1].lower()
+    scodec = "mov_text" if ext in (".mp4", ".m4v", ".mov") else ("webvtt" if ext == ".webm" else "srt")
     cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", base_video]
     maps = ["-map", "0:v?", "-map", "0:a?", "-map", "0:t?"]
     n_in, meta = 1, []   # meta entries: (language, title, default, forced, edited)

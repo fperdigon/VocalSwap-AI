@@ -247,8 +247,7 @@ def main():
         import traceback
         traceback.print_exc()
         print(f"An error occurred: {e}")
-    finally:
-        pass
+        raise SystemExit(1)
 
 if __name__ == "__main__":
     main()
