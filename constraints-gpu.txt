@@ -1,0 +1,15 @@
+# Combination verified on older NVIDIA GPUs (Maxwell, sm_52, e.g. Tesla M40).
+# See the "Docker" section of the README for why each pin exists.
+torch==2.3.1
+torchaudio==2.3.1
+torchvision==0.18.1
+numpy<2
+transformers==4.57.6
+typing_extensions==4.16.0
+coqui-tts==0.28.0
+whisperx==3.3.1
+demucs==4.1.0
+librosa==0.11.0
+pydub==0.25.1
+faster-whisper==1.1.0
+ctranslate2==4.4.0

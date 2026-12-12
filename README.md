@@ -86,7 +86,7 @@ python main.py --mode sentence --video "vid.mp4" --target "old" --replacement "n
 Verify your hardware and setup with random samples:
 ```bash
 # Place any video as 'input_video.mkv' in the root
-python test.py
+python e2e_demo.py
 ```
 
 ### 7. Editing one language track of a multi-language file (automatic, non-interactive)
@@ -155,6 +155,50 @@ When in `--interactive` mode, use these keys to fine-tune your results:
 
 ## Temporary Files
 All intermediate data (cached vocals, AI takes, alignment JSONs) are stored in `temp_data/<video_name>/`. The root directory remains clean.
+
+## Development
+
+[![tests](https://github.com/fperdigon/VocalSwap-AI/actions/workflows/tests.yml/badge.svg)](https://github.com/fperdigon/VocalSwap-AI/actions/workflows/tests.yml)
+
+### Running the tests
+
+The unit tests need no GPU and download no models: `tests/conftest.py` stubs `torch`, `whisperx`,
+`TTS` and `demucs`, so only the light dependencies are required (plus the `ffmpeg` binary for the
+audio tests, which are skipped when it is missing).
+
+```bash
+pip install -r requirements-test.txt
+python -m pytest
+```
+
+GitHub Actions runs the same suite on Python 3.10 and 3.11 (`.github/workflows/tests.yml`).
+`e2e_demo.py` is the old manual end-to-end script; it needs a GPU, models and a sample video.
+
+### Docker (GPU)
+
+```bash
+docker build -t vocalswap-ai .
+docker run --rm --gpus device=<gpu-uuid> \
+  --env-file whisper.env \
+  -v "$PWD/data:/data" \
+  -v vocalswap-cache:/root/.cache \
+  vocalswap-ai --video /data/movie.mkv --target "old" --replacement "new" ...
+```
+
+- `--gpus device=<gpu-uuid>`: pick the GPU by UUID (`nvidia-smi -L`) or index.
+- `--env-file`: a file with `WHISPER_API_BASE`, `WHISPER_API_KEY` and `WHISPER_API_MODEL` for
+  `--whisper-backend api`. Keep it out of the repository (`.env` is git-ignored).
+- `/data` is the working directory: mount your videos, subtitles and the output location there.
+  Mount a volume on `/root/.cache` to keep downloaded models between runs.
+- The entrypoint is `python main.py`, so everything after the image name is a normal argument.
+
+Why the versions are pinned (`constraints-gpu.txt`): this is the combination verified on older
+NVIDIA GPUs (Maxwell, sm_52, e.g. Tesla M40). Newer PyTorch builds drop those architectures, so
+`torch`/`torchaudio`/`torchvision` stay at 2.3.1 / 0.18.1 (CUDA 12.1). `transformers` 5.x fails to
+import with torch 2.3.1, hence `transformers==4.57.6` (with `typing_extensions==4.16.0`). `numpy<2`
+matches the compiled wheels of that stack, and `faster-whisper==1.1.0` with `ctranslate2==4.4.0`,
+`whisperx==3.3.1`, `coqui-tts==0.28.0`, `demucs==4.1.0`, `librosa==0.11.0` and `pydub==0.25.1` are
+the releases tested together.
 
 ## License
 

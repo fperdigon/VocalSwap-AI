@@ -25,7 +25,7 @@ def main():
     video_path = "input_video.mkv"
     
     if not os.path.exists(video_path):
-        print(f"Error: {video_path} not found. Please place a video file named '{video_path}' in the root directory or update test.py.")
+        print(f"Error: {video_path} not found. Please place a video file named '{video_path}' in the root directory or update e2e_demo.py.")
         return
 
     output_dir = "test_samples"
