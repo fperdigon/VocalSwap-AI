@@ -34,6 +34,8 @@ def main():
     parser.add_argument("--template-search", action="store_true", help="For subtitle hits that cannot be aligned, search the word acoustically using confirmed occurrences as templates")
     parser.add_argument("--keep-unverified", choices=["original", "silence", "best"], default="original", help="With --verify-api: when no take is understood in context, keep the original audio (default), mute the voice keeping the background (silence), or use the best take anyway")
     parser.add_argument("--detect-only", action="store_true", help="Only detect and report occurrences (no generation, no output file)")
+    parser.add_argument("--final-scan", choices=["off", "report", "mute"], default="off", help="After editing, re-transcribe the finished track and look for leftover target occurrences: 'report' lists them (stdout + report), 'mute' also replaces them with the background stem, up to 3 passes (default: off)")
+    parser.add_argument("--final-scan-threshold", type=float, default=0.8, help="Similarity (0-1) for a word or word group to count as a leftover target (default: 0.8)")
     parser.add_argument("--report", help="Write detections, per-take metrics and choices to this JSON file")
     
     args = parser.parse_args()
@@ -126,7 +128,10 @@ def main():
             verify_api=args.verify_api,
             mix=args.mix,
             original_audio_path=native_path,
-            report_path=args.report
+            report_path=args.report,
+            final_scan_opts=None if args.final_scan == "off" else {
+                "mode": args.final_scan, "threshold": args.final_scan_threshold,
+                "backend": args.whisper_backend, "model": args.model, "prompt": args.whisper_prompt}
         )
         
         if args.detect_only:
