@@ -111,6 +111,32 @@ written to `--report`.
 **`--mix splice`** copies the original track and only replaces short crossfaded windows around each
 change, so the rest of the track is not touched by the vocal separation.
 
+### 8. Target variants (several spellings or forms of the same target)
+The same target often appears under several forms: a nickname, a plural, a baby-talk form, or an
+alternative phrasing of a phrase. List them all so every form is found and replaced. A target file
+holds one variant per line; blank lines and lines starting with `#` are ignored, and the first
+remaining line is the canonical target:
+```text
+# variants of the target (fictional example)
+little rabbit
+rabbit
+bunny
+bunnies
+```
+```bash
+python main.py --video vid.mp4 --target-file target.txt --replacement "kitten"
+# or on the command line:
+python main.py --video vid.mp4 --target "little rabbit" --target-alt "rabbit|bunny|bunnies" --replacement "kitten"
+```
+Every variant (single or multi-word) is used everywhere the target is: transcript matching, subtitle
+cues, subtitle mapping, cue re-transcription, the plausibility and boundary checks, and
+`--verify-api` (a take fails if ANY variant is still heard). Overlapping hits of different variants
+count as one occurrence (the longer variant wins), and the report records which variant matched in
+each occurrence (`"variant"`; `variant <n>` with `--hide-target`, which never prints any variant).
+`--variant-fuzzy 0.85` also accepts transcript words of 4+ characters that sound like a variant
+(for words Whisper spells oddly); each such hit is logged, so check them with `--detect-only` first.
+A single `--target` or a one-line target file behaves exactly as before.
+
 ## Key Arguments
 
 | Argument | Description |
@@ -129,7 +155,9 @@ change, so the rest of the track is not touched by the vocal separation.
 | `--audio-track` | Edit only this audio track (index or language tag such as `spa`); everything else is copied. |
 | `--whisper-backend` | `local` (WhisperX here) or `api` (OpenAI-compatible endpoint from `WHISPER_API_BASE`, `WHISPER_API_KEY`, `WHISPER_API_MODEL`). |
 | `--subs`, `--subs-offset` | External SRT for the subtitle fallback, shifted by the given seconds. |
-| `--target-file`, `--hide-target` | Read the target from a file and keep it out of logs and the report. |
+| `--target-file`, `--hide-target` | Read the target from a file (one variant per line, `#` comments, first line canonical) and keep it out of logs and the report. |
+| `--target-alt` | Extra variants of the target, separated by `\|` (each may be several words). |
+| `--variant-fuzzy` | Phonetic similarity threshold (0-1) to also accept oddly spelled transcript words of 4+ characters close to a variant; off by default, every hit is logged. |
 | `--auto-select`, `--verify-api` | Choose takes automatically by pitch/cadence similarity; with `--verify-api` each take is spliced into its sentence and accepted only if the replacement is heard and the target is not. |
 | `--keep-unverified` | With `--verify-api`, when no take passes: `original` (keep the old audio), `silence` (mute the voice, keep the background) or `best`. |
 | `--map-min-score` | Minimum alignment score for a word placed from subtitles (default 0.5). |
