@@ -1,0 +1,3 @@
+# Optional: local Whisper transcription and the WhisperX aligner (--whisper-backend local, --aligner whisperx)
+-r requirements.txt
+git+https://github.com/m-bain/whisperX.git
